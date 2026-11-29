@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# clip-md -- save the clipboard's Markdown (e.g. an Obsidian Web Clipper clip) to ~/tmp/<slug>.md (KTA-104).
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+usage: clip-md [-n NAME] [-f] [-h]
+
+Save the clipboard's contents, byte for byte, to ~/tmp/<slug>.md.
+
+The file name is taken from, in order: --name; the YAML frontmatter's title:
+field; the first "# " heading; otherwise clip-YYYYMMDD-HHMMSS. It is slugified
+with the same rules as youtube-md and fix-file-name.sh.
+
+  -n, --name NAME   name the file from NAME instead of the clip
+  -f, --force       replace an existing file instead of saving as <slug>-2.md
+  -h, --help        show this help
+EOF
+}
+
+NAME=""
+FORCE=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--name)
+            [[ $# -ge 2 ]] || { echo "error: $1 needs a value" >&2; usage >&2; exit 1; }
+            NAME="$2"; shift 2 ;;
+        --name=*) NAME="${1#--name=}"; shift ;;
+        -f|--force) FORCE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf "error: unknown argument: '%s'\n" "$1" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+work="$(mktemp)"
+trap 'rm -f "$work"' EXIT
+
+# Read the clipboard into $work without altering it. Wayland first (the FLDW's KDE
+# Plasma), then X11, then macOS. A tool that reports an empty clipboard (wl-paste exits
+# non-zero) leaves $work empty, which the check below reports.
+if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
+    wl-paste --no-newline >"$work" 2>/dev/null || true
+elif [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
+    xclip -o -selection clipboard >"$work" 2>/dev/null || true
+elif [[ -n "${DISPLAY:-}" ]] && command -v xsel >/dev/null 2>&1; then
+    xsel -ob >"$work" 2>/dev/null || true
+elif command -v pbpaste >/dev/null 2>&1; then
+    pbpaste >"$work" 2>/dev/null || true
+else
+    echo "error: no clipboard tool found (need wl-paste, xclip, xsel or pbpaste)" >&2
+    exit 1
+fi
+
+if ! grep -q '[^[:space:]]' "$work"; then
+    echo "error: clipboard is empty; nothing saved" >&2
+    exit 1
+fi
+
+# Title: frontmatter title: field first, then the first "# " heading outside it.
+title_from_clip() {
+    awk '
+        NR == 1 && /^---[[:space:]]*$/ { fm = 1; next }
+        fm && /^---[[:space:]]*$/ { fm = 0; next }
+        fm && /^title:[[:space:]]*/ {
+            t = $0; sub(/^title:[[:space:]]*/, "", t); sub(/[[:space:]]+$/, "", t)
+            if (t ~ /^".*"$/ || t ~ /^\047.*\047$/) t = substr(t, 2, length(t) - 2)
+            if (t != "") { print t; exit }
+        }
+        !fm && /^# / && heading == "" { heading = substr($0, 3) }
+        END { if (heading != "") print heading }
+    ' "$1" | head -n 1
+}
+
+slugify() {
+    printf '%s' "$1" \
+        | sed -E 's/[^a-zA-Z0-9.]+/-/g' \
+        | sed -E 's/-\././g' \
+        | sed -E 's/^-+//; s/-+$//' \
+        | tr '[:upper:]' '[:lower:]'
+}
+
+title="${NAME:-$(title_from_clip "$work")}"
+slug="$(slugify "$title")"
+[[ -n "$slug" ]] || slug="clip-$(date '+%Y%m%d-%H%M%S')"
+
+OUTPUT_DIR="$HOME/tmp"
+mkdir -p "$OUTPUT_DIR"
+MD_FILE="$OUTPUT_DIR/${slug}.md"
+
+if [[ -e "$MD_FILE" ]]; then
+    if [[ "$FORCE" -eq 1 ]]; then
+        printf 'warning: %s already exists — overwriting (--force)\n' "$MD_FILE" >&2
+    else
+        n=2
+        while [[ -e "$OUTPUT_DIR/${slug}-${n}.md" ]]; do n=$((n + 1)); done
+        printf 'warning: %s already exists — saving as %s-%s.md\n' "$MD_FILE" "$slug" "$n" >&2
+        MD_FILE="$OUTPUT_DIR/${slug}-${n}.md"
+    fi
+fi
+
+cp "$work" "$MD_FILE"
+printf 'Saved: %s\n' "$MD_FILE"
