@@ -2765,6 +2765,87 @@ Markdown for a real video reads usefully stays a human judgment.
 
 ---
 
+## `clip-md`
+
+Save whatever Markdown is on the clipboard to `~/tmp/<slug>.md`, whatever
+directory the command is run from (KTA-104). Built for Obsidian Web Clipper in
+LibreWolf, whose *Save file…* menu offers only *Add to Obsidian* and *Copy to
+clipboard*: clip with *Copy to clipboard*, then run `clip-md`. Web Clipper runs
+in the signed-in browser, so it gets YouTube transcripts that `youtube-md`
+cannot while YouTube's bot wall is up (KTA-102).
+
+### Usage
+
+```bash
+clip-md [-n NAME] [-f] [-h]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `-n`, `--name NAME` | Name the file from `NAME` instead of the clip |
+| `-f`, `--force` | Replace an existing file instead of saving as `<slug>-2.md` |
+| `-h`, `--help` | Show usage and exit 0 |
+
+An unknown argument, or `--name` with no value, exits 1 with usage on stderr.
+
+### Behavior
+
+1. Reads the clipboard into a temporary file without altering it, using the
+   first tool that applies: `wl-paste --no-newline` when `$WAYLAND_DISPLAY` is
+   set (the FLDW's KDE Plasma); `xclip -o -selection clipboard`, then
+   `xsel -ob`, when `$DISPLAY` is set; `pbpaste` (macOS). With none available:
+   `error: no clipboard tool found (need wl-paste, xclip, xsel or pbpaste)`,
+   exit 1.
+2. An empty or whitespace-only clipboard (including `wl-paste` reporting
+   "Nothing is copied") prints `error: clipboard is empty; nothing saved` and
+   exits 1. Nothing is written.
+3. Chooses the name from, in order: `--name`; the `title:` field of YAML
+   frontmatter at the top of the clip (surrounding single or double quotes
+   removed; Web Clipper's default template writes one); the first `# ` heading
+   outside the frontmatter; otherwise `clip-YYYYMMDD-HHMMSS`.
+4. Slugifies it with the `youtube-md` / `fix-file-name.sh` rules: runs of
+   characters other than letters, digits and dots become one hyphen; a hyphen
+   before a dot is dropped; leading and trailing hyphens are stripped;
+   lowercased. A name that slugifies to nothing falls back to the timestamp.
+5. Creates `~/tmp` if needed. If `~/tmp/<slug>.md` exists, it is kept and the
+   clip is saved as the first free `<slug>-2.md`, `<slug>-3.md`, … with a
+   warning on stderr; with `--force` the existing file is replaced, also with a
+   warning.
+6. Copies the clip to the file byte for byte and prints `Saved: <full path>`.
+
+### Examples
+
+```bash
+clip-md
+# → Saved: /home/<user>/tmp/pragmatism-vs.-prudence-in-the-church-a-study-story-with-taylor-diroberto.md
+
+clip-md --name "church study notes"   # → ~/tmp/church-study-notes.md
+clip-md --force                       # replace a clip saved earlier under the same name
+```
+
+### Tests
+
+```bash
+bash tests/clip-md.test.sh
+```
+
+A stub `wl-paste` (or `pbpaste`) on `PATH` serves fixture clips, and `HOME` is
+a throwaway directory, so neither the real clipboard nor `~/tmp` is touched. It
+covers: frontmatter titles (quoted and unquoted), heading, timestamp fallback,
+`--name`, empty and whitespace-only clipboards, collision to `-2` and `-3`,
+`--force`, the macOS path, no clipboard tool, bad arguments and `--help`, and
+compares every saved file with the clip byte for byte. It exits non-zero on
+any failure and copies the failing cases to
+`~/evidence/clip-md-test/<UTC timestamp>/`. The real browser-to-file run is a
+manual check: clip in LibreWolf, run `clip-md`, read the file.
+
+### Dependencies
+
+`bash`, `awk`, `sed`, `tr`, `grep`, `head`, `cp`, `mkdir`, `mktemp`, `date`;
+one of `wl-paste` (`wl-clipboard`), `xclip`, `xsel` or `pbpaste`
+
+---
+
 ## `fix-file-name.sh`
 
 Rename a file so its name contains only lowercase alphanumeric characters, dots,
