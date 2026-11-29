@@ -2657,9 +2657,9 @@ a filename, prints a warning, recommends `fix-file-name.sh`, and exits 1.
 
 ## `youtube-md`
 
-Fetch a YouTube video's title, slugify it, then parse the page with `defuddle`
-and save the result as a Markdown file in `~/tmp`, whatever directory the
-command is run from.
+Save a YouTube video as a Markdown file in `~/tmp`, whatever directory the
+command is run from. The page is parsed with `defuddle` when that works; when it
+does not, the file is built from `yt-dlp`'s metadata instead (KTA-102).
 
 ### Usage
 
@@ -2671,20 +2671,68 @@ If `URL` is omitted the script prompts interactively.
 
 ### Behavior
 
-1. Validates that `yt-dlp` and `defuddle` are on `$PATH`; exits 1 if either is
-   missing.
-2. Fetches the video title with `yt-dlp --print "%(title)s" --no-download`.
-   All `yt-dlp` warnings are suppressed (stderr → `/dev/null`). Exits 1 if
-   the title comes back empty (invalid URL, private video, etc.).
-3. Slugifies the title using the same rules as `fix-file-name.sh`: runs of
+1. Validates that `yt-dlp` and `python3` are on `$PATH`; exits 1 if either is
+   missing. `defuddle` is optional: without it the yt-dlp path is used.
+2. Trims whitespace from the URL and rejects anything that is not an
+   `http(s)` URL on `youtube.com`, `youtu.be` (or the `www.`, `m.`, `music.`
+   subdomains) with `error: not a YouTube URL: '<input>'`, exit 1, before
+   `yt-dlp` runs (KTA-98).
+3. Fetches the video's metadata once with
+   `yt-dlp --dump-single-json --skip-download`. Exits 1 with
+   `error: could not fetch video title from <URL>`, followed by yt-dlp's own
+   stderr, if no title comes back (private or removed video, network failure).
+4. Slugifies the title using the same rules as `fix-file-name.sh`: runs of
    non-alphanumeric characters (except dots) collapse to a single hyphen; a
    hyphen immediately before a dot is dropped; leading/trailing hyphens are
-   stripped; the result is lowercased.
-4. Creates `~/tmp` if it does not exist.
-5. Runs `defuddle parse --md "$URL"` and redirects stdout to
-   `~/tmp/<slug>.md`. Prints a warning to stderr if the file already exists
-   (it is overwritten).
-6. Prints `Saved: <full path>` to stdout on success.
+   stripped; the result is lowercased. Creates `~/tmp` if needed.
+5. Runs `defuddle parse --md "$URL"`. Its output is used only if defuddle exits
+   0 **and** the output holds something other than blank lines and bare image
+   embeds. defuddle's stderr is always discarded: on YouTube, defuddle 0.18.x
+   prints `Failed to parse URL: TypeError: Invalid URL ... input: 'undefined'`
+   stack traces that are harmless (fixed upstream in 0.19).
+6. Otherwise prints
+   `defuddle extracted no content; building Markdown from yt-dlp metadata` to
+   stderr, makes a second `yt-dlp` call for English subtitles
+   (`--write-subs --write-auto-subs --sub-langs en,en-US,en-GB,en-orig`), and
+   writes:
+
+   ```markdown
+   # <title>
+
+   - **Channel:** [<channel>](<channel URL>)
+   - **Published:** YYYY-MM-DD
+   - **Duration:** H:MM:SS
+   - **Source:** <URL>
+
+   ## Description
+
+   <description>
+
+   ## Transcript
+
+   <caption text, one paragraph>
+   ```
+
+   Lines with no value are omitted. The transcript prefers a manual caption
+   track over the auto-generated one, strips VTT timing and inline tags, and
+   drops the repeated lines auto-captions produce as each cue rolls in.
+7. If neither path produced content, prints
+   `error: no content could be extracted from <URL>; nothing saved` and exits 1
+   without touching `~/tmp`.
+8. Otherwise moves the result to `~/tmp/<slug>.md` (warning on stderr if it
+   already exists; it is overwritten) and prints `Saved: <full path>`.
+
+### Why the fallback exists
+
+On 2026-11-29 YouTube began serving the FLDW a "Sign in to confirm you're not
+a bot" page (`playabilityStatus: LOGIN_REQUIRED`) for anonymous requests. That
+page has no title, description or captions, so defuddle returned only
+`![](<URL>)` and the old script saved it and reported success. yt-dlp still gets
+the title, channel, date and description through its other player clients, but
+**not captions** while the wall is up: the transcript section appears only when
+YouTube lets yt-dlp fetch subtitles. Getting past the wall for transcripts would
+need browser cookies (`yt-dlp --cookies-from-browser`), which this script
+deliberately does not use.
 
 ### Examples
 
@@ -2695,9 +2743,25 @@ youtube-md https://www.youtube.com/watch?v=dQw4w9WgXcQ
 youtube-md   # prompts for URL
 ```
 
+### Tests
+
+```bash
+bash tests/youtube-md.test.sh                     # stubbed yt-dlp/defuddle, no network
+YOUTUBE_MD_LIVE=1 bash tests/youtube-md.test.sh   # plus one run against real YouTube
+```
+
+The harness stubs `yt-dlp` and `defuddle` on `PATH` and uses a throwaway
+`HOME`. It covers: defuddle content used and its traces suppressed; the
+bot-wall fallback and every metadata line; the transcript; defuddle failing or
+absent; no title (exit 1, nothing written); KTA-98 rejection before `yt-dlp`
+runs; and overwrite. It exits non-zero on any failure and copies the failing
+cases' output to `~/evidence/youtube-md-test/<UTC timestamp>/`. Whether the
+Markdown for a real video reads usefully stays a human judgment.
+
 ### Dependencies
 
-`yt-dlp`, `defuddle`, `bash`, `mkdir`, `sed`, `tr`
+`yt-dlp`, `python3` (stdlib only), `bash`, `grep`, `mkdir`, `mktemp`, `mv`,
+`sed`, `tr`; optionally `defuddle`
 
 ---
 
