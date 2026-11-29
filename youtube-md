@@ -6,7 +6,7 @@ require_cmd() {
 }
 
 require_cmd yt-dlp
-require_cmd defuddle
+require_cmd python3
 
 if [[ $# -gt 0 ]]; then
     YOUTUBE_URL="$1"
@@ -34,10 +34,79 @@ if [[ ! "$YOUTUBE_URL" =~ $youtube_url_re ]]; then
     exit 1
 fi
 
-printf 'Fetching video title...\n' >&2
-ytdlp_err="$(mktemp)"
-trap 'rm -f "$ytdlp_err"' EXIT
-YOUTUBE_VIDEO_TITLE="$(yt-dlp --no-update --print "%(title)s" --no-download --no-check-formats --ignore-no-formats-error "$YOUTUBE_URL" 2>"$ytdlp_err" || true)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# Render the fallback Markdown from yt-dlp's metadata JSON, plus a transcript when a
+# subtitle file was fetched. Used when defuddle extracts nothing — e.g. when YouTube
+# serves this host a "confirm you're not a bot" page with no metadata in it (KTA-102).
+# shellcheck disable=SC2016
+render_py='
+import json, re, sys
+from pathlib import Path
+
+info = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+subs = sorted(Path(sys.argv[2]).glob("*.vtt"))
+
+def get(k):
+    v = info.get(k)
+    return str(v).strip() if v not in (None, "") else ""
+
+title = get("title")
+if not title:
+    sys.exit(1)
+url = get("webpage_url")
+channel = get("channel") or get("uploader")
+channel_url = get("channel_url") or get("uploader_url")
+date = get("upload_date")
+if re.fullmatch(r"\d{8}", date):
+    date = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+duration = get("duration_string")
+
+out = [f"# {title}", ""]
+if channel:
+    out.append(f"- **Channel:** [{channel}]({channel_url})" if channel_url else f"- **Channel:** {channel}")
+if date:
+    out.append(f"- **Published:** {date}")
+if duration:
+    out.append(f"- **Duration:** {duration}")
+if url:
+    out.append(f"- **Source:** {url}")
+description = get("description")
+if description:
+    out += ["", "## Description", "", description]
+
+def vtt_text(path):
+    lines, last = [], None
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line == "WEBVTT" or "-->" in line or re.fullmatch(r"\d+", line):
+            continue
+        if re.match(r"(Kind|Language|NOTE|STYLE)\b", line):
+            continue
+        line = re.sub(r"<[^>]+>", "", line).strip()
+        # Auto-generated captions repeat each line as the next cue rolls in.
+        if line and line != last:
+            lines.append(line)
+            last = line
+    return " ".join(lines)
+
+if subs:
+    # Prefer a manual track (en.vtt, en-US.vtt) over the auto-generated one.
+    subs.sort(key=lambda p: ("orig" in p.name, len(p.name)))
+    text = vtt_text(subs[0])
+    if text:
+        out += ["", "## Transcript", "", text]
+
+print("\n".join(out))
+'
+
+printf 'Fetching video metadata...\n' >&2
+info_json="$work/info.json"
+ytdlp_err="$work/yt-dlp.err"
+yt-dlp --no-update --dump-single-json --skip-download --no-check-formats --ignore-no-formats-error \
+    "$YOUTUBE_URL" >"$info_json" 2>"$ytdlp_err" || true
+YOUTUBE_VIDEO_TITLE="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("title") or "")' "$info_json" 2>/dev/null || true)"
 
 if [[ -z "$YOUTUBE_VIDEO_TITLE" ]]; then
     printf 'error: could not fetch video title from %s\n' "$YOUTUBE_URL" >&2
@@ -55,11 +124,43 @@ slug="$(printf '%s' "$YOUTUBE_VIDEO_TITLE" \
 OUTPUT_DIR="$HOME/tmp"
 mkdir -p "$OUTPUT_DIR"
 MD_FILE="$OUTPUT_DIR/${slug}.md"
+draft="$work/draft.md"
+
+# True when a Markdown file holds more than blank lines and bare image embeds —
+# defuddle's output for a page it could not read is just "![](<url>)".
+has_content() {
+    grep -qvE '^[[:space:]]*(!\[[^]]*\]\([^)]*\))?[[:space:]]*$' "$1"
+}
+
+printf 'Parsing: %s\n' "$YOUTUBE_VIDEO_TITLE" >&2
+used=""
+if command -v defuddle >/dev/null 2>&1; then
+    # defuddle's stderr is kept out of the terminal: it carries harmless "Failed to parse
+    # URL ... input: 'undefined'" stack traces (defuddle 0.18.x) on every YouTube page.
+    if defuddle parse --md "$YOUTUBE_URL" >"$draft" 2>"$work/defuddle.err" && has_content "$draft"; then
+        used="defuddle"
+    fi
+fi
+
+if [[ -z "$used" ]]; then
+    printf 'defuddle extracted no content; building Markdown from yt-dlp metadata\n' >&2
+    mkdir -p "$work/subs"
+    yt-dlp --no-update --skip-download --no-check-formats --ignore-no-formats-error \
+        --write-subs --write-auto-subs --sub-langs 'en,en-US,en-GB,en-orig' --sub-format vtt \
+        -o "$work/subs/v.%(ext)s" "$YOUTUBE_URL" >/dev/null 2>&1 || true
+    if python3 -I -c "$render_py" "$info_json" "$work/subs" >"$draft" 2>"$work/render.err" && has_content "$draft"; then
+        used="yt-dlp"
+    fi
+fi
+
+if [[ -z "$used" ]]; then
+    printf 'error: no content could be extracted from %s; nothing saved\n' "$YOUTUBE_URL" >&2
+    grep -h '^Error' "$work/defuddle.err" "$work/render.err" 2>/dev/null >&2 || true
+    exit 1
+fi
 
 if [[ -e "$MD_FILE" ]]; then
     printf 'warning: %s already exists — overwriting\n' "$MD_FILE" >&2
 fi
-
-printf 'Parsing: %s\n' "$YOUTUBE_VIDEO_TITLE" >&2
-defuddle parse --md "$YOUTUBE_URL" > "$MD_FILE"
+mv "$draft" "$MD_FILE"
 printf 'Saved: %s\n' "$MD_FILE"
