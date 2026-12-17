@@ -84,6 +84,9 @@ mutations (each takes the lock, rereads, snapshots, validates, then publishes):
                                      '## Lane ID', keeping the text as a 'Title:' line
 read-only:
   status, where, history, show VERSION, diff VERSION [OTHER], repos, lock-status
+  status --json [--lane ID] [--since TS]
+                                     lane evidence for ConTower (schema ai-checkpoint.status/1):
+                                     no lock, no write, no checkpoint text
 maintenance:
   prune [--dry-run]                  apply the 90-day retention now
   break-lock --expect FINGERPRINT    Kevin only: remove a lock he verified is dead
@@ -95,7 +98,11 @@ exit status: 0 done, 1 failed (unchanged), 2 usage, 3 lane missing (unchanged),
 4 lane exists (unchanged), 5 lock not acquired (unchanged), 6 rejected by
 validation (unchanged), 7 recovery copy failed (unchanged), 8 the change TOOK
 EFFECT but a later step failed (do not retry), 9 restore or migrate needs
-confirmation (unchanged)."""
+confirmation (unchanged).
+status --json: 0 read (with --lane: present and confirmed, and changed at or
+after --since), 1 cannot be established, 2 usage, 3 lane missing or removed,
+10 not applicable (positively outside git, no --dir), 11 lane did not change
+at or after --since."""
 
 
 class HelperError(Exception):
@@ -1431,6 +1438,10 @@ def cmd_migrate(args) -> int:
 
 
 def cmd_status(args) -> int:
+    if args.json:
+        return cmd_status_json(args)
+    if args.lane is not None or args.since is not None:
+        raise HelperError("--lane and --since are for status --json", EXIT_USAGE)
     loc = resolve_location(args.repo, args.dir)
     print(f"checkpoint: {loc.checkpoint}")
     current, info = read_current(loc)
@@ -1536,6 +1547,343 @@ def cmd_prune(args) -> int:
     return EXIT_OK
 
 
+# --------------------------------------------------------------------------- status --json
+#
+# AI-175: read-only lane evidence for ConTower ALL STOP. It answers whether a lane exists and when
+# the lane itself last changed, from the checkpoint and its recovery history, without the lock and
+# without writing anything: no lock, no repository id file, no history directory, no prune. It
+# never prints checkpoint text: lane ids, version ids, times, operations and the tool's own fixed
+# messages only.
+#
+# A lane's evidence is the newest recovery record that names it as the lane changed (an add,
+# update or remove), and only after it agrees with the checkout (repository id, checkpoint path,
+# primary checkout, location kind), its own version id and time, its stored copy (checksum, lane
+# list) and the lane's current text. A newer version that only carries an unchanged copy of the
+# lane is not its evidence. The read is lock-free, so it is checked again before it is believed.
+
+STATUS_SCHEMA = "ai-checkpoint.status/1"
+EXIT_NOT_APPLICABLE = 10   # status --json: the path is positively outside any checkpoint
+EXIT_STALE = 11            # status --json --lane --since: the lane did not change at or after it
+DEFAULT_GIT_TIMEOUT = 10.0
+SINCE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
+LANE_OPERATIONS = ("add", "update", "remove")
+
+
+class Unconfirmed(Exception):
+    """Evidence cannot be established. The message is the tool's own, never checkpoint text."""
+
+
+def _between_observations() -> None:
+    """Test seam: called between the first read and the re-check."""
+
+
+def parse_since(text: str) -> datetime.datetime:
+    if not SINCE_RE.match(text):
+        raise HelperError("--since must be RFC 3339 with seconds and an offset, for example "
+                          "2026-12-16T19:30:00-05:00 or 2026-12-17T00:30:00Z", EXIT_USAGE)
+    head, _, rest = text.replace("Z", "+00:00").partition(".")
+    if rest:                                     # Python 3.9 wants 3 or 6 fractional digits
+        digits = re.match(r"\d+", rest).group(0)
+        head = head + "." + digits.ljust(6, "0") + rest[len(digits):]
+    try:
+        return datetime.datetime.fromisoformat(head).astimezone(datetime.timezone.utc)
+    except ValueError as exc:
+        raise HelperError(f"--since {text!r} is not a valid time", EXIT_USAGE) from exc
+
+
+def git_timeout() -> float:
+    try:
+        return max(0.1, float(os.environ.get("AI_CHECKPOINT_GIT_TIMEOUT", DEFAULT_GIT_TIMEOUT)))
+    except ValueError:
+        return DEFAULT_GIT_TIMEOUT
+
+
+def probe_git(path: str, *args: str, across: bool = False) -> tuple[int, str, str]:
+    env = dict(git_env(), LC_ALL="C", LANGUAGE="C")
+    if across:
+        env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "1"
+    try:
+        proc = subprocess.run(["git", "-C", path, *args], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                              env=env, timeout=git_timeout(), check=False)
+    except subprocess.TimeoutExpired:
+        raise Unconfirmed(f"git did not answer within {git_timeout():g} s") from None
+    except OSError:
+        raise Unconfirmed("git could not be run") from None
+    return proc.returncode, proc.stdout.strip(), proc.stderr
+
+
+def positively_outside_git(path: str, stderr: str) -> bool:
+    """Only git's own 'not a git repository' answer, from a search nothing limited.
+
+    git stops at a filesystem boundary (a separately mounted /tmp, for example) without looking
+    further up, so that answer is asked again across filesystems. A repository found only that
+    way is ambiguous -- the mutating commands would not use it -- so it is not 'outside'."""
+    def complete(err: str) -> bool:
+        return ("not a git repository" in err and "filesystem boundary" not in err
+                and "dubious ownership" not in err)
+    if complete(stderr):
+        return True
+    if "filesystem boundary" not in stderr or "dubious ownership" in stderr:
+        return False
+    code, _, err = probe_git(path, "rev-parse", "--git-dir", across=True)
+    return code != 0 and complete(err)
+
+
+def accessible_dir(path: str) -> bool:
+    return os.path.isdir(path) and os.access(path, os.R_OK | os.X_OK)
+
+
+def locate_for_status(repo: str | None, directory: str | None) -> Location | None:
+    """The checkpoint's Location, None when it is positively not applicable, or Unconfirmed."""
+    if directory is not None:
+        root = os.path.abspath(os.path.expanduser(directory))
+        if not accessible_dir(root):
+            raise Unconfirmed("--dir is not an accessible directory")
+        code, _, err = probe_git(root, "rev-parse", "--git-dir")
+        if code == 0:
+            raise HelperError(f"--dir {root} is inside a git repository; use --repo", EXIT_USAGE)
+        if not positively_outside_git(root, err):
+            raise Unconfirmed("git could not establish that --dir is outside a repository")
+        return Location("dir", root, None)
+    start = os.path.abspath(os.path.expanduser(repo or os.getcwd()))
+    if not accessible_dir(start):
+        raise Unconfirmed("the directory does not exist or cannot be read")
+    code, common, err = probe_git(start, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code != 0:
+        if positively_outside_git(start, err):
+            return None
+        raise Unconfirmed("git could not establish the repository")
+    common = os.path.normpath(common)
+    if os.path.basename(common) == ".git":
+        return Location("git", os.path.dirname(common), common)
+    code, listing, _ = probe_git(start, "worktree", "list", "--porcelain")
+    lines = listing.split("\n\n")[0].splitlines() if code == 0 else []
+    if not lines or not lines[0].startswith("worktree ") or "bare" in lines:
+        raise Unconfirmed("git could not establish the primary working tree")
+    return Location("git", lines[0][len("worktree "):], common)
+
+
+def read_optional(path: str, what: str) -> bytes | None:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Unconfirmed(f"{what} cannot be read") from None
+
+
+class Observation:
+    """One lock-free read of a checkpoint and its recovery history, and its re-check."""
+
+    def __init__(self, loc: Location):
+        self.loc = loc
+        self.read = {}                 # path -> bytes or None, every file the answer rests on
+        self.names = []                # version ids listed
+        self.records = {}              # version id -> record, or None when unreadable
+        self.versions = None
+        self.repo_id = None
+
+    def file(self, path: str, what: str) -> bytes | None:
+        data = read_optional(path, what)
+        self.read.setdefault(path, data)
+        return data
+
+    def list_versions(self) -> list[str]:
+        try:
+            names = os.listdir(self.versions)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            raise Unconfirmed("the recovery history cannot be listed") from None
+        return sorted(n[:-5] for n in names if n.endswith(".json") and VERSION_ID_RE.match(n[:-5]))
+
+    def record(self, version: str) -> dict | None:
+        if version not in self.records:
+            data = self.file(os.path.join(self.versions, version + ".json"), "a recovery record")
+            try:
+                record = json.loads(data.decode("utf-8")) if data is not None else None
+            except (ValueError, UnicodeDecodeError):
+                record = None
+            self.records[version] = record if isinstance(record, dict) else None
+        return self.records[version]
+
+    def start(self) -> tuple[bytes | None, Doc | None]:
+        current = self.file(self.loc.checkpoint, "the checkpoint")
+        doc = None
+        if current is not None:
+            try:
+                doc = parse(decode(current, "the checkpoint"), "the checkpoint")
+            except HelperError:
+                raise Unconfirmed("the checkpoint cannot be split into lane sections") from None
+        raw = self.file(self.loc.id_file, "the repository id file")
+        if raw is not None:
+            value = raw.decode("utf-8", "replace").strip()
+            if not REPO_ID_RE.match(value):
+                raise Unconfirmed("the repository id file does not hold a valid id")
+            self.repo_id = value
+            self.versions = History(value).versions
+            self.names = self.list_versions()
+        return current, doc
+
+    def last_change(self, lane_id: str) -> tuple[str | None, dict | None]:
+        """The newest record that changed this lane, or a problem."""
+        for version in reversed(self.names):
+            record = self.record(version)
+            if record is None:
+                return ("a newer recovery record cannot be read, so the lane's last change "
+                        "cannot be established"), None
+            if record.get("kind") not in ("after", "deleted"):
+                continue
+            if record.get("lane") == lane_id:
+                if record.get("operation") not in LANE_OPERATIONS:
+                    return ("the lane was last changed by restore or migrate; it is "
+                            "unconfirmed until its next update"), None
+                return None, record
+            if record.get("operation") in ("restore", "migrate") and lane_id in (record.get("lanes") or []):
+                return ("the lane was last changed by restore or migrate; it is unconfirmed "
+                        "until its next update"), None
+        return None, None
+
+    def check_record(self, version: str, record: dict, lane_id: str) -> tuple[str | None, Doc | None]:
+        """The record agrees with this checkout and with itself; its stored copy, parsed."""
+        loc = self.loc
+        when = parse_iso(record.get("utc"))
+        match = VERSION_ID_RE.match(version)
+        if (record.get("version") != version or record.get("format") != FORMAT_VERSION
+                or record.get("repository_id") != self.repo_id
+                or record.get("checkpoint_path") != loc.checkpoint
+                or record.get("primary_checkout") != loc.root
+                or record.get("location_kind") != loc.kind
+                or when is None or match is None
+                or when.strftime("%Y%m%dT%H%M%S.%fZ") != match.group("ts")):
+            return "the lane's recovery record does not agree with this checkpoint", None
+        if record.get("kind") == "deleted":
+            return None, None
+        data = self.file(os.path.join(self.versions, version + ".md"), "a recovery copy")
+        if data is None or sha256(data) != record.get("sha256") or len(data) != record.get("size"):
+            return "the lane's recovery copy is missing or does not match its checksum", None
+        try:
+            copy = parse(decode(data, "version"), "version")
+        except HelperError:
+            return "the lane's recovery copy cannot be split into lane sections", None
+        if copy.ids() != record.get("lanes"):
+            return "the lane's recovery record does not list its own lanes", None
+        return None, copy
+
+    def lane(self, lane_id: str, doc: Doc | None, since: datetime.datetime | None) -> dict:
+        entry = {"lane": lane_id, "state": "missing", "confirmed": False, "operation": None,
+                 "version": None, "utc": None, "updated_since": None, "problem": None}
+        current = doc.get(lane_id) if doc else None
+        problem, record = self.last_change(lane_id)
+        if record is not None:
+            version = record.get("version")
+            problem, copy = self.check_record(version if isinstance(version, str) else "", record, lane_id)
+            if problem is None:
+                operation = record["operation"]
+                entry.update(operation=operation, version=version, utc=record["utc"])
+                if since is not None:
+                    entry["updated_since"] = parse_iso(record["utc"]) >= since
+                kept = copy.get(lane_id) if copy else None
+                if operation == "remove":
+                    if kept is not None or lane_id in (record.get("lanes") or []):
+                        problem = "the lane's removal record still holds the lane"
+                    elif current is not None:
+                        problem = "the recovery history says the lane was removed, but it is present"
+                    else:
+                        entry["state"] = "removed"
+                elif kept is None or lane_id not in record.get("lanes", []):
+                    problem = "the lane is not in the version that records its change"
+                elif current is None:
+                    problem = "the recovery history says the lane is present, but it is not"
+                elif current.body != kept.body:
+                    problem = ("the lane's text differs from its last recorded change "
+                               "(edited outside this helper, or a change is in progress)")
+                else:
+                    entry.update(state="present", confirmed=True)
+        elif problem is None and current is not None:
+            problem = "no recovery record of the lane's last change"
+        if problem is not None:
+            entry.update(state="present" if current is not None else entry["state"],
+                         confirmed=False, problem=problem)
+        return entry
+
+    def recheck(self, lane_ids: set) -> bool:
+        """True when nothing the answer rests on changed since it was read."""
+        for path, first in self.read.items():
+            try:
+                if read_optional(path, "a file") != first:
+                    return False
+            except Unconfirmed:
+                return False
+        if self.versions is None:
+            return read_optional(self.loc.id_file, "the repository id file") is None
+        for version in sorted(set(self.list_versions()) - set(self.names)):
+            data = read_optional(os.path.join(self.versions, version + ".json"), "a recovery record")
+            try:
+                record = json.loads(data.decode("utf-8")) if data is not None else None
+            except (ValueError, UnicodeDecodeError):
+                return False
+            if not isinstance(record, dict) or record.get("lane") in lane_ids or \
+                    record.get("operation") in ("restore", "migrate"):
+                return False
+        return True
+
+
+def status_document(args) -> dict:
+    since = parse_since(args.since) if args.since else None
+    if args.lane is not None and not LANE_ID_RE.match(args.lane):
+        raise HelperError(f"invalid lane id {args.lane!r}", EXIT_USAGE)
+    doc = {"schema": STATUS_SCHEMA, "generated_at": iso(utc_now()), "applicable": None,
+           "basis": None, "location": None, "repository_id": None, "checkpoint": None,
+           "since": iso(since) if since else None, "lanes": [], "lane": None, "problems": [],
+           "exit_code": EXIT_FAILED}
+    try:
+        loc = locate_for_status(args.repo, args.dir)
+        if loc is None:
+            doc.update(applicable=False, basis="not-in-a-git-repository",
+                       exit_code=EXIT_NOT_APPLICABLE)
+            return doc
+        doc.update(applicable=True, location={"kind": loc.kind, "root": loc.root,
+                                              "checkpoint": loc.checkpoint})
+        obs = Observation(loc)
+        current, parsed = obs.start()
+        doc.update(repository_id=obs.repo_id, checkpoint="present" if current is not None else "absent")
+        ids = parsed.ids() if parsed else []
+        doc["lanes"] = [obs.lane(lane_id, parsed, since) for lane_id in ids]
+        if args.lane is not None:
+            doc["lane"] = next((e for e in doc["lanes"] if e["lane"] == args.lane), None) \
+                or obs.lane(args.lane, parsed, since)
+        _between_observations()
+        if not obs.recheck(set(ids) | {args.lane}):
+            raise Unconfirmed("the checkpoint or its recovery history changed during observation; "
+                              "ask again")
+    except Unconfirmed as exc:
+        doc["problems"].append(str(exc))
+        if doc["lane"]:
+            doc["lane"]["confirmed"] = False
+        return doc
+    lane = doc["lane"]
+    if lane is None:
+        doc["exit_code"] = EXIT_OK
+    elif lane["problem"]:
+        doc["exit_code"] = EXIT_FAILED
+    elif lane["state"] != "present":
+        doc["exit_code"] = EXIT_LANE_MISSING
+    elif since is not None and not lane["updated_since"]:
+        doc["exit_code"] = EXIT_STALE
+    else:
+        doc["exit_code"] = EXIT_OK
+    return doc
+
+
+def cmd_status_json(args) -> int:
+    doc = status_document(args)
+    print(json.dumps(doc, indent=1, sort_keys=True))
+    return doc["exit_code"]
+
+
 def build_parser() -> argparse.ArgumentParser:
     where = argparse.ArgumentParser(add_help=False)
     group = where.add_mutually_exclusive_group()
@@ -1575,8 +1923,13 @@ def build_parser() -> argparse.ArgumentParser:
                      help="give the legacy heading on LINE this id instead of its first word "
                           "(repeatable); use when that word would duplicate another lane")
     cmd.set_defaults(func=cmd_migrate)
-    sub.add_parser("status", parents=[where], help="lanes, lock and history").set_defaults(
-        func=cmd_status)
+    cmd = sub.add_parser("status", parents=[where], help="lanes, lock and history")
+    cmd.add_argument("--json", action="store_true",
+                     help="read-only lane evidence as JSON (schema ai-checkpoint.status/1)")
+    cmd.add_argument("--lane", help="with --json: the lane to report on")
+    cmd.add_argument("--since", metavar="TS",
+                     help="with --json: RFC 3339 time the lane must have changed at or after")
+    cmd.set_defaults(func=cmd_status)
     sub.add_parser("where", parents=[where], help="print the paths in use").set_defaults(
         func=cmd_where)
     cmd = sub.add_parser("history", parents=[where, by_id], help="list recovery versions")

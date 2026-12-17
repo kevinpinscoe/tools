@@ -381,6 +381,7 @@ ai-checkpoint update --repo ~/Projects/private/matomo --lane "$LANE_ID" --sectio
 
 # Read-only
 ai-checkpoint status            # lanes, lock holder, history location
+ai-checkpoint status --json --lane "$LANE_ID" --since TIME   # lane evidence (see below)
 ai-checkpoint where             # the checkpoint, lock, id file and history paths
 ai-checkpoint history           # recovery versions, newest first
 ai-checkpoint show VERSION      # one version's source, time, operation and lanes
@@ -496,6 +497,111 @@ ai-checkpoint migrate --repo ~/Projects/example --yes \
 - It does not add the `Started:`, `Ticket:`, `### Summary` or `### Collision scope` that a
   legacy lane may lack. Those are checked only when the lane's owner next writes it with `update`.
 - A file with no malformed heading, or no file at all, is reported and left alone (exit 0).
+
+### Lane evidence for ConTower (`status --json`, AI-175)
+
+ConTower's ALL STOP (CT-84) must establish that a session saved its checkpoint lane for the
+current shutdown request. It does this without parsing this helper's storage and without reading
+checkpoint text. `status --json` gives it that evidence:
+
+```bash
+ai-checkpoint status --json --repo /path/in/repo --lane "$LANE_ID" --since 2026-12-16T19:30:00-05:00
+ai-checkpoint status --json --dir "$CHOSEN_DIR" --lane "$LANE_ID"   # outside git
+ai-checkpoint status --json                                         # every lane, no verdict
+```
+
+It is strictly read-only. It takes no lock. It creates no repository id file, history directory
+or temporary file, and it never prunes. It prints no checkpoint text, only lane ids, version
+ids, times, operations and the helper's own fixed messages. Errors other than usage errors go
+into the JSON, never to stderr, so no file content can leak through them. Plain `status` is unchanged, and `--lane` and
+`--since` are refused without `--json`. `--since` is RFC 3339 with seconds and an offset (`Z`
+or `±HH:MM`, optional fraction). Times are compared as instants, so
+`2026-12-17T00:30:00Z` and `2026-12-16T19:30:00-05:00` are the same request.
+
+**A lane's evidence is its own last change.** It is the newest recovery record whose `lane` is
+the requested lane and whose operation is `add`, `update` or `remove`. A newer version that
+only carries an unchanged copy of the lane, because another lane changed, is not its evidence.
+The record is believed only when all of these hold:
+
+- its repository id, checkpoint path, primary checkout and location kind match the location
+  asked about, so the same lane id in another repository or a copied directory never counts;
+- its version id matches its file name and its time;
+- its stored copy matches its checksum, size and lane list;
+- the lane's current text is byte for byte the text in that copy.
+
+A lane edited by hand, or last changed by `restore` or `migrate`, therefore reads as
+unconfirmed until its next `update`. So does a lane whose record was pruned after 90 days.
+
+The document, schema `ai-checkpoint.status/1` (pinned by `tests/test_ai_checkpoint.py`), with
+synthetic values:
+
+```json
+{
+ "applicable": true,
+ "basis": null,
+ "checkpoint": "present",
+ "exit_code": 0,
+ "generated_at": "2026-12-17T00:41:07.512204Z",
+ "lane": {"confirmed": true, "lane": "0aaa1111-2222-4333-8444-555555555555", "operation": "update",
+          "problem": null, "state": "present", "updated_since": true,
+          "utc": "2026-12-17T00:40:55.118342Z", "version": "20261217T004055.118342Z-3f2a9c1e"},
+ "lanes": [{"confirmed": true, "lane": "0aaa1111-2222-4333-8444-555555555555", "operation": "update",
+            "problem": null, "state": "present", "updated_since": true,
+            "utc": "2026-12-17T00:40:55.118342Z", "version": "20261217T004055.118342Z-3f2a9c1e"}],
+ "location": {"checkpoint": "/work/example/CHECKPOINT.md", "kind": "git", "root": "/work/example"},
+ "problems": [],
+ "repository_id": "6c1f0e9a2b7d4c3e8f5a1b2c3d4e5f60",
+ "schema": "ai-checkpoint.status/1",
+ "since": "2026-12-17T00:30:00.000000Z"
+}
+```
+
+A lane's `state` is `present`, `removed` (its last recorded change removed it) or `missing`
+(no record of it, and not in the file). `confirmed` is true only for a present lane whose
+evidence passed every check above; otherwise `problem` says why. `updated_since` is set when
+`--since` was given and the lane's last change is known.
+
+| Exit | Without `--lane` | With `--lane` |
+| --- | --- | --- |
+| `0` | The location was read. It confirms no lane; read `lanes` | The lane is present and confirmed, and changed at or after `--since` if given |
+| `1` | Cannot be established: git failed, timed out or is missing; the directory, checkpoint or history cannot be read; the checkpoint cannot be split into lanes; or something changed during the read | The same, or the lane's evidence failed a check (`lane.problem`) |
+| `2` | Invalid usage: a bad `--since` or lane id, `--lane`/`--since` without `--json`, or `--dir` inside a git repository | The same |
+| `3` | — | The lane is `missing` or `removed` |
+| `10` | Not applicable: the path is positively outside any git repository and no `--dir` was given | The same |
+| `11` | — | The lane is present and confirmed, but its last change is before `--since` |
+
+**Not applicable is reported only when it is positively established.** git must answer
+"not a git repository" from a search nothing limited. A search stopped at a filesystem boundary
+is asked again across filesystems, and a repository found only that way counts as an error.
+Dubious ownership, a timeout, a missing `git`, or a directory that cannot be read is exit `1`,
+never `10`. An error never waives a checkpoint obligation.
+
+**Consistency.** The read takes no lock, so it is not an atomic snapshot. It reads the
+checkpoint, the id file and the history records it needs. Then it checks them again: every
+file it read must be unchanged, and no new record for a lane it reported may have appeared.
+Anything changed, gone, incomplete or contradictory is exit `1` ("changed during
+observation"); ask again. The answer describes the moment it was read. A change made after the
+re-check is not seen.
+
+**Execution time.** Each git call times out after 10 seconds (`AI_CHECKPOINT_GIT_TIMEOUT`
+overrides it), and at most two are made. The rest is local file reads: at most every history
+record's metadata, plus one stored copy per reported lane. With about 1,000 recorded versions
+the command runs in about 0.1 seconds. That is a practical bound, not a guarantee, because a
+stalled filesystem can block a read indefinitely. The caller must enforce its own timeout.
+
+**The consumer contract (CT-84).** For ALL STOP, ConTower must:
+
+1. Give the lane's own checkpoint location (`--repo` for its working directory, or the `--dir`
+   that holds its checkpoint), its lane id, and the shutdown request's time as `--since`.
+2. Ask again for each request, and never reuse an earlier answer.
+3. Run it under an external timeout, and treat a timeout as unconfirmed.
+4. Treat only exit `0` with `--lane` and `--since` as evidence that the lane was saved for this
+   request. Treat `3` (missing or removed), `11` (stale), `1` (error, malformed, inconsistent or
+   changed) and anything unexpected as unconfirmed.
+5. Accept `10` as not applicable only for the location it named, and never because of an error.
+6. Never take exit `0` alone as ALL STOP completion. This is checkpoint evidence only. It does
+   not establish that memory was saved, work stopped, elapsed time was recorded or Claude Code
+   exited.
 
 ### Failure behavior and exit status
 
@@ -704,7 +810,7 @@ failed generation and malformed results, recovery-storage failure, other lanes k
 byte (CRLF included), concurrent writers, unique version ids under rapid and same-microsecond
 writes, removal of the last lane, restore safety, permissions, retention, separate clones,
 two paths to one checkout (the Mac and `mac-container` arrangement), locks that must not be
-broken by age, `SIGTERM` before publication, and interrupted first creation.
+broken by age, `SIGTERM` before publication, and interrupted first creation, and `status --json` lane evidence (applicability, lane-specific and consistent evidence, time boundaries, no write and no checkpoint text).
 
 Fault injection uses `AI_CHECKPOINT_TEST_HOOK`, which is for the test suite only.
 
