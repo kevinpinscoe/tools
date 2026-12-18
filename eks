@@ -144,6 +144,47 @@ def build_ui(clusters):
     return selected[0]
 
 
+def sso_session_for(profile):
+    """The profile's sso_session name from ~/.aws/config, or "" if it has none."""
+    result = subprocess.run(
+        ["aws", "configure", "get", "sso_session", "--profile", profile],
+        capture_output=True, text=True, check=False,
+    )
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def sso_login(profile):
+    # Same rule as ~/.environment/env.sh (WMI-121): a profile that uses
+    # sso_session must log in with --sso-session, so the CLI writes a token
+    # with a refreshToken in the session-keyed cache file. --profile writes a
+    # legacy token the SDKs cannot refresh.
+    session = sso_session_for(profile)
+    if session:
+        cmd = ["aws", "sso", "login", "--sso-session", session]
+    else:
+        cmd = ["aws", "sso", "login", "--profile", profile]
+    subprocess.run(cmd, check=True)
+
+
+def write_env_file(profile):
+    # The same lines ~/.environment/env.sh writes (WMI-121), so `eks` and the
+    # profile aliases leave the shell in the same state.
+    os.makedirs(os.path.dirname(ENV_FILE), exist_ok=True)
+    with open(ENV_FILE, "w") as f:
+        f.write(f"export AWS_PROFILE={profile}\n")
+        f.write(f"export AWS_DEFAULT_PROFILE={profile}\n")
+        f.write("unset AWS_ACCESS_KEY_ID\n")
+        f.write("unset AWS_SECRET_ACCESS_KEY\n")
+        f.write(f"printf '%s' '{profile}' > \"$HOME/.aws/active_profile\"\n")
+        f.write(
+            'if [ -n "$ZSH_VERSION" ]; then\n'
+            "    . ~/.bash.d/98_zsh_prompt\n"
+            "else\n"
+            "    . ~/.bash.d/98_bash_prompt\n"
+            "fi\n"
+        )
+
+
 def apply_cluster(cluster, account, desc):
     print(f"Cluster: {cluster}")
     print(f"Profile: {account}")
@@ -153,14 +194,9 @@ def apply_cluster(cluster, account, desc):
     if in_mac_container():
         subprocess.run(["sso-docker"], check=True)
     else:
-        subprocess.run(["aws", "sso", "login", "--profile", account], check=True)
+        sso_login(account)
 
-    os.makedirs(os.path.dirname(ENV_FILE), exist_ok=True)
-    with open(ENV_FILE, "w") as f:
-        f.write(f"export AWS_PROFILE={account}\n")
-        f.write(f"export AWS_DEFAULT_PROFILE={account}\n")
-        f.write("unset AWS_ACCESS_KEY_ID\n")
-        f.write("unset AWS_SECRET_ACCESS_KEY\n")
+    write_env_file(account)
 
     time.sleep(2)
 
