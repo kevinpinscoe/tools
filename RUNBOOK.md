@@ -2629,7 +2629,7 @@ workload PAT, OpenBao `app/what-did-i-github`, never with a human's or an AI age
 - macOS is unchanged: gh from `PATH` (the `~/private-tools/gh` wrapper there) with its
   environment inherited untouched, `GH_TOKEN` included (KSA-358 F3); an incomplete GitHub section
   is shown in the note but still exits 0.
-- Tests: `bash tests/what-did-i-github.test.sh` (hermetic; 97 checks, including every-page failures,
+- Tests: `bash tests/what-did-i-github.test.sh` (hermetic; 99 checks, including every-page failures, 401/403 denial,
   rate limits, timeouts, normal pagination end, truncation and the macOS environment).
 
 Provisioning, the PAT's exact settings and Kevin's steps:
