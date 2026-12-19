@@ -81,6 +81,7 @@ if path.startswith("/repos/kevinpinscoe/private-x/commits"):
     if sc == "fail1": out(500, {"message": "boom"})
     if sc == "fail2": out(200, [one(i) for i in range(100)]) if page == 1 else out(500, {"message": "boom"})
     if sc == "many": out(200, [one(i) for i in range(100)])
+    if sc == "forbidden": out(403, {"message": "Resource not accessible by personal access token"})
 out(404, {"message": "Not Found"})
 STUB
 chmod +x "$T/bin/gh"
@@ -195,7 +196,7 @@ check "more commits than the page cap: non-zero" "$(rc many)" 1
 has   "note says the commit list was truncated" "list truncated" "$NOTE"
 check "commits read before the cap are kept" "$(mk github_commits)" 1000
 
-echo "9. commits page 1 or page 2 fails: INCOMPLETE, non-zero"
+echo "9. commits page 1 or page 2 fails, or permission is denied: INCOMPLETE, non-zero"
 run_py c1 GH_CONFIG_DIR="$(brokered_dir c1)" STUB_COMMITS=fail1
 check "commits page 1 fails: non-zero" "$(rc c1)" 1
 has   "note names the repository and page" "kevinpinscoe/private-x: commits page 1 failed" "$NOTE"
@@ -205,6 +206,9 @@ run_py c2 GH_CONFIG_DIR="$(brokered_dir c2)" STUB_COMMITS=fail2
 check "commits page 2 fails: non-zero" "$(rc c2)" 1
 has   "note names page 2" "commits page 2 failed" "$NOTE"
 check "page 1's 100 commits kept" "$(mk github_commits)" 100
+run_py c403 GH_CONFIG_DIR="$(brokered_dir c403)" STUB_COMMITS=forbidden
+check "permission denied (HTTP 403, not a rate limit): non-zero" "$(rc c403)" 1
+has   "note names the denial" "commits page 1 failed (HTTP 403)" "$NOTE"
 
 echo "10. macOS keeps its previous gh environment (F3)"
 d="$T/mac"; mkdir -p "$d/home" "$d/journal"
