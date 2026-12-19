@@ -81,10 +81,47 @@ ON_WORK_MACBOOK = sys.platform == "darwin"
 WORK_AI_BAO = os.path.expanduser(
     "~/Projects/private/secrets-management/scripts/work-ai-bao"
 )
-# Same reasoning as BAO_BIN. gh currently lives in /usr/bin, which the timer's
-# PATH does include, so a bare "gh" happens to work today — but that is luck, not
-# design, and it is exactly how the bao breakage went unnoticed. Resolve it.
-GH_BIN = os.environ.get("GH_BIN") or shutil.which("gh") or "/usr/bin/gh"
+# GitHub (KSA-358). On Linux the credential is a dedicated, read-only workload PAT
+# (app/what-did-i-github) that the `what-did-i` wrapper delivers through
+# `parzival exec --as what-did-i what-did-i-github`: a gh hosts.yml in a RAM-backed
+# GH_CONFIG_DIR. The real gh is run by its full path, never through ~/private-tools/gh,
+# whose routing is for humans and agents, and never with ~/.config/gh, GH_TOKEN or
+# GITHUB_TOKEN. With no brokered GH_CONFIG_DIR, GitHub is reported UNAVAILABLE and
+# gh is not run at all (fail closed). macOS keeps its previous behaviour: gh from PATH.
+ON_LINUX = sys.platform.startswith("linux")
+GH_BIN = os.environ.get("GH_BIN") or (
+    "/usr/bin/gh" if ON_LINUX else (shutil.which("gh") or "/usr/bin/gh")
+)
+_GH_TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
+class GitHubUnavailable(Exception):
+    """GitHub could not be read, so the GitHub section of the note is incomplete."""
+
+
+def github_credential_problem():
+    """Return why no brokered GitHub credential is usable (Linux), or None."""
+    if not ON_LINUX:
+        return None
+    reason = os.environ.get("WHATDIDI_GITHUB_UNAVAILABLE")
+    if reason:
+        return reason
+    cfg = os.environ.get("GH_CONFIG_DIR", "")
+    if not cfg:
+        return "no brokered GitHub credential (GH_CONFIG_DIR is not set; run through the what-did-i wrapper)"
+    home_cfg = os.path.realpath(os.path.expanduser("~/.config"))
+    real = os.path.realpath(cfg)
+    if real == home_cfg or real.startswith(home_cfg + os.sep):
+        return f"GH_CONFIG_DIR points into ~/.config ({cfg}); only a Parzival-rendered directory is accepted"
+    if not os.path.isfile(os.path.join(cfg, "hosts.yml")):
+        return "the brokered GH_CONFIG_DIR holds no hosts.yml"
+    return None
+
+
+def gh_env():
+    env = {k: v for k, v in os.environ.items() if k not in _GH_TOKEN_VARS}
+    env.update({"GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"})
+    return env
 
 # How long to wait for OpenBao to actually serve before giving up on Gitea.
 # openbao.service is Type=oneshot and returns as soon as `docker compose up -d`
@@ -111,16 +148,53 @@ def date_bounds(target: date):
 
 
 def run_gh(path, jq_filter=None):
+    """Return the parsed JSON of `gh api <path>`, or None on any failure."""
     cmd = [GH_BIN, "api", path]
     if jq_filter:
         cmd += ["--jq", jq_filter]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, env=gh_env(), timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if result.returncode != 0:
         return None
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError:
         return None
+
+
+def github_probe():
+    """Authenticate to GitHub with `gh api -i /user`.
+
+    Returns (login, token_expiry); token_expiry is the PAT's
+    github-authentication-token-expiration header, or "" when GitHub sends none.
+    Raises GitHubUnavailable when there is no usable credential or GitHub refuses it.
+    """
+    problem = github_credential_problem()
+    if problem:
+        raise GitHubUnavailable(problem)
+    try:
+        result = subprocess.run([GH_BIN, "api", "-i", "/user"], capture_output=True,
+                                text=True, env=gh_env(), timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitHubUnavailable(f"could not run {GH_BIN}: {exc.__class__.__name__}")
+    head, _, body = result.stdout.replace("\r\n", "\n").partition("\n\n")
+    status = head.split("\n", 1)[0].strip()
+    if result.returncode != 0:
+        raise GitHubUnavailable(f"GitHub authentication failed ({status or 'no response'})")
+    expiry = ""
+    for line in head.split("\n")[1:]:
+        name, _, value = line.partition(":")
+        if name.strip().lower() == "github-authentication-token-expiration":
+            expiry = value.strip()
+    try:
+        login = json.loads(body).get("login", "")
+    except (json.JSONDecodeError, AttributeError):
+        raise GitHubUnavailable("GitHub /user returned an unreadable response")
+    if not login:
+        raise GitHubUnavailable("GitHub /user returned no login")
+    return login, expiry
 
 
 def gitea_get(path, token, params=None):
@@ -149,6 +223,9 @@ def get_github_commits(since, until):
     # scrolled onto page 2+ silently reported zero GitHub commits.
     for page in range(1, 11):
         events = run_gh(f"/users/{GITHUB_USER}/events?per_page=100&page={page}")
+        if events is None and page == 1:
+            # Later pages end with HTTP 422 by design; the first one never should.
+            raise GitHubUnavailable("could not read the GitHub events feed")
         if not events:
             break
         for ev in events:
@@ -158,12 +235,15 @@ def get_github_commits(since, until):
 
     jq = '[.[] | {sha: .sha[:7], message: (.commit.message | split("\\n")[0]), date: .commit.committer.date, author: .commit.author.email}]'
     commits_by_repo = {}
+    unreadable = []
     for repo in sorted(repos_today):
         path = f"/repos/{repo}/commits?since={since}&until={until}&author={GITHUB_USER}&per_page=100"
         data = run_gh(path, jq_filter=jq)
-        if data:
+        if data is None:
+            unreadable.append(repo)
+        elif data:
             commits_by_repo[repo] = data
-    return commits_by_repo
+    return commits_by_repo, unreadable
 
 
 def get_gitea_commits(token, since, until):
@@ -361,7 +441,8 @@ def format_date(raw):
         return raw[:16]
 
 
-def build_markdown(target: date, github_commits, gitea_commits):
+def build_markdown(target: date, github_commits, gitea_commits, github_problem=None,
+                   github_unreadable=()):
     label = "today" if target == date.today() else target.isoformat()
     lines = [
         "---",
@@ -381,13 +462,18 @@ def build_markdown(target: date, github_commits, gitea_commits):
     no_commits = f"*(no commits {label})*\n"
 
     lines.append("### GitHub\n")
+    if github_problem:
+        lines.append(f"> **GitHub UNAVAILABLE — this section is incomplete.** {github_problem}\n")
+    if github_unreadable:
+        lines.append("> **GitHub INCOMPLETE — commits could not be read for:** "
+                     + ", ".join(f"`{r}`" for r in github_unreadable) + "\n")
     if github_commits:
         for repo, commits in sorted(github_commits.items()):
             lines.append(f"#### {repo}\n")
             for c in commits:
                 lines.append(f"- `{c['sha']}` {c['message']} ({format_date(c['date'])})")
             lines.append("")
-    else:
+    elif not github_problem:
         lines.append(no_commits)
 
     lines.append(f"### Gitea ({GITEA_HOST.replace('https://', '')})\n")
@@ -427,13 +513,21 @@ def parse_iso_date(arg):
 
 
 def write_run_marker(target: date, out_path, github_ok, gitea_ok,
-                     github_commits, gitea_commits):
-    """Record the outcome of this run for the monitoring check to assert against."""
+                     github_commits, gitea_commits, github_complete=None,
+                     github_error="", github_token_expires=""):
+    """Record the outcome of this run for the monitoring check to assert against.
+
+    github_token_expires is the workload PAT's expiry as GitHub reports it; it is read
+    by ~/admin/check-github-token-expiry (KSA-358). It is a date, never a credential.
+    """
     marker = {
         "date": target.isoformat(),
         "output_file": out_path,
         "output_bytes": os.path.getsize(out_path) if os.path.exists(out_path) else 0,
         "github_ok": github_ok,
+        "github_complete": github_ok if github_complete is None else github_complete,
+        "github_error": github_error,
+        "github_token_expires": github_token_expires,
         "gitea_ok": gitea_ok,
         "github_commits": sum(len(v) for v in github_commits.values()),
         "gitea_commits": sum(len(v) for v in gitea_commits.values()),
@@ -471,7 +565,18 @@ def main():
     since, until = date_bounds(target)
 
     print(f"Fetching GitHub commits for {target.isoformat()}...", file=sys.stderr)
-    github_commits = get_github_commits(since, until)
+    github_commits, github_unreadable = {}, []
+    github_problem, github_expiry, github_ok = None, "", False
+    try:
+        _login, github_expiry = github_probe()
+        github_ok = True
+        github_commits, github_unreadable = get_github_commits(since, until)
+    except GitHubUnavailable as exc:
+        github_problem = str(exc)
+        print(f"Error: GitHub UNAVAILABLE: {github_problem}", file=sys.stderr)
+    if github_unreadable:
+        print("Error: GitHub commits could not be read for: " + ", ".join(github_unreadable),
+              file=sys.stderr)
 
     token = get_gitea_token()
 
@@ -488,19 +593,28 @@ def main():
             file=sys.stderr,
         )
 
-    content = build_markdown(target, github_commits, gitea_commits)
+    content = build_markdown(target, github_commits, gitea_commits, github_problem,
+                             github_unreadable)
 
     out_path = write_output(target, content)
 
     # Reachability probes, not commit counts: an empty report is ambiguous on its
     # own — a quiet day and a broken credential both produce zero commits.
-    github_ok = run_gh("/user") is not None
+    github_complete = github_ok and not github_problem and not github_unreadable
     gitea_ok = bool(token) and gitea_get("/user", token) is not None
-    write_run_marker(target, out_path, github_ok, gitea_ok,
-                     github_commits, gitea_commits)
+    github_error = github_problem or (
+        "commits unreadable for: " + ", ".join(github_unreadable) if github_unreadable else "")
+    write_run_marker(target, out_path, github_ok and not github_problem, gitea_ok,
+                     github_commits, gitea_commits, github_complete=github_complete,
+                     github_error=github_error, github_token_expires=github_expiry)
 
     print(f"\nWritten to: {out_path}\n", file=sys.stderr)
     print(content)
+
+    # KSA-358: an incomplete GitHub section is a failed run on Linux, so systemd and
+    # sentinel see it, not only check-what-did-i. macOS keeps exiting 0, as before.
+    if ON_LINUX and not github_complete:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

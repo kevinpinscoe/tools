@@ -2593,6 +2593,9 @@ Sections show "*(no commits today)*" (or "*(no commits yesterday)*") when nothin
   "output_file": "/home/kinscoe/Journal/personal-journal/ACCOMPLISHMENTS/2026-07/git-work-for-2026-07-25.md",
   "output_bytes": 3416,
   "github_ok": true,
+  "github_complete": true,
+  "github_error": "",
+  "github_token_expires": "2027-12-19 09:00:00 -0500",
   "gitea_ok": true,
   "github_commits": 1,
   "gitea_commits": 30,
@@ -2600,7 +2603,29 @@ Sections show "*(no commits today)*" (or "*(no commits yesterday)*") when nothin
 }
 ```
 
-`github_ok` / `gitea_ok` are **reachability probes** (`gh api /user` and Gitea `/user`), not commit counts — a quiet day and a broken credential both produce zero commits, so counts cannot tell them apart. `~/admin/check-what-did-i/` asserts against these flags.
+`github_ok` / `gitea_ok` are **reachability probes** (`gh api /user` and Gitea `/user`), not commit counts — a quiet day and a broken credential both produce zero commits, so counts cannot tell them apart. `~/admin/check-what-did-i/` asserts against these flags. `github_complete` is false when any GitHub read failed (the probe, the events feed, or one repository's commits), and `github_error` says which. `github_token_expires` is the workload PAT's expiry from GitHub's `github-authentication-token-expiration` header (a date, never the token); `~/admin/check-github-token-expiry` reads it (KSA-358).
+
+**GitHub credential (Linux, KSA-358).** GitHub is read with a dedicated, read-only, fine-grained
+workload PAT, OpenBao `app/what-did-i-github`, never with a human's or an AI agent's credential:
+
+- The `what-did-i` wrapper nests `parzival exec --as what-did-i what-did-i-github` inside the
+  Gitea exec. Only the inner call carries `PARZIVAL_OPENBAO_*`, naming the dedicated `what-did-i`
+  AppRole (`~/.config/parzival/what-did-i.role-id`, `what-did-i.cred`), so Gitea keeps the host's
+  default AppRole and the GitHub fetch uses only the dedicated one.
+- The profile renders a `gh` `hosts.yml` into a RAM-backed `GH_CONFIG_DIR`. The `.py` runs
+  `/usr/bin/gh` by full path (not `~/private-tools/gh`, whose routing is for humans and agents),
+  strips `GH_TOKEN`/`GITHUB_TOKEN` from gh's environment and refuses a `GH_CONFIG_DIR` under
+  `~/.config`.
+- **Fail closed.** No AppRole files, no brokered `GH_CONFIG_DIR`, a refused token, or an unreadable
+  events feed or repository: the note's GitHub section says **GitHub UNAVAILABLE** or **GitHub
+  INCOMPLETE** with the reason (never "no commits"), the marker records it, and the run exits 1.
+  If Parzival cannot fetch the token at all, the run fails before writing anything. There is no
+  fallback to `~/.config/gh`, `run-as-kevin.sh` or the agents' `github-pr-kevinpinscoe`.
+- macOS is unchanged: gh from `PATH` (the `~/private-tools/gh` wrapper there), and an incomplete
+  GitHub section is shown in the note but still exits 0.
+
+Provisioning, the PAT's exact settings and Kevin's steps:
+`~/Projects/private/parzival-k-fed-config/provisioning/what-did-i-github.md`.
 
 **GitHub** — uses `gh api /users/kevinpinscoe/events` to identify repos that
 received a `PushEvent` on the target date. For each such repo, calls
@@ -2652,7 +2677,9 @@ All timestamps are converted from UTC to local time in the output.
 
 No configuration files are needed beyond the standard tool authentication:
 
-- `gh` must be authenticated (`gh auth status` should show `kevinpinscoe`).
+- **Linux:** the `what-did-i` AppRole and the `what-did-i-github` profile must be provisioned
+  (see *GitHub credential* above). Native `gh auth` is not used and must not be restored for this
+  job. **macOS:** `gh` on `PATH` must be able to call `gh api /user`.
 - The Gitea token must be retrievable from OpenBao:
   `bao kv get -field=token -mount=app gitea`. This requires a valid vault token
   at the host-appropriate path (`~/.vault-token` on work-macbook/mac-container,
