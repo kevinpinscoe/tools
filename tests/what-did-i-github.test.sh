@@ -210,6 +210,14 @@ run_py c403 GH_CONFIG_DIR="$(brokered_dir c403)" STUB_COMMITS=forbidden
 check "permission denied (HTTP 403, not a rate limit): non-zero" "$(rc c403)" 1
 has   "note names the denial" "commits page 1 failed (HTTP 403)" "$NOTE"
 
+echo "9b. brokered path: no ambient Gitea fallback (F5)"
+mkdir -p "$T/gfb/home/.environment"; echo "ambient-session-token" > "$T/gfb/home/.environment/.vault-token"
+printf '#!/bin/sh\necho "$*" >> "%s/bao-calls"; echo gitea-from-ambient\n' "$T/gfb" > "$T/bin/bao"; chmod +x "$T/bin/bao"
+run_py gfb GH_CONFIG_DIR="$(brokered_dir gfb)" WHATDIDI_BROKERED=1 BAO_BIN="$T/bin/bao"
+check "ambient OpenBao token never used for Gitea" "$([ -e "$T/gfb/bao-calls" ] && echo used || echo unused)" unused
+check "Gitea reported unavailable instead" "$(mk gitea_ok)" False
+has   "the refusal is logged" "not falling back to an ambient OpenBao token" "$T/gfb/err"
+
 echo "10. macOS keeps its previous gh environment (F3)"
 d="$T/mac"; mkdir -p "$d/home" "$d/journal"
 env -i PATH=/usr/bin:/bin HOME="$d/home" JOURNAL_PATH="$d/journal" GH_BIN="$T/bin/gh" STUB_DIR="$d" \
@@ -230,7 +238,7 @@ cat > "$W/bin/parzival" <<'STUB'
 { printf 'CALL'; printf ' %s' "$@"; printf '\n'; env | grep '^PARZIVAL_OPENBAO_AUTH=' || echo 'no-approle-env'; env | grep -c -E '^(GH_TOKEN|GH_HOST|GH_BIN)=' ; } >> "$STUB_LOG"
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; exec "$@"
 STUB
-printf '#!/bin/sh\nenv | grep -E "^(WHATDIDI_GITHUB_UNAVAILABLE|GITHUB_USER)=" | sort > "$STUB_LOG.py" ; exit 0\n' > "$W/bin/python3"
+printf '#!/bin/sh\nenv | grep -E "^(WHATDIDI_GITHUB_UNAVAILABLE|GITHUB_USER|WHATDIDI_BROKERED)=" | sort > "$STUB_LOG.py" ; exit 0\n' > "$W/bin/python3"
 chmod +x "$W/bin/"*
 env -i PATH="$W/bin:/usr/bin:/bin" HOME="$W/home" STUB_LOG="$W/log" GH_TOKEN=leak GH_HOST=x GH_BIN=/tmp/evil bash "$ROOT/what-did-i" yesterday >/dev/null 2>&1
 has   "missing AppRole: GitHub reported unavailable" "not provisioned" "$W/log.py"
@@ -243,7 +251,7 @@ check "provisioned: Gitea exec first" "$(sed -n 1p "$W/log" | cut -d' ' -f1-5)" 
 check "provisioned: Gitea exec uses the default AppRole" "$(sed -n 2p "$W/log")" no-approle-env
 check "provisioned: GitHub exec second" "$(sed -n 4p "$W/log" | cut -d' ' -f1-5)" "CALL exec --as what-did-i what-did-i-github"
 check "provisioned: GitHub exec uses the dedicated AppRole" "$(sed -n 5p "$W/log")" PARZIVAL_OPENBAO_AUTH=approle
-check "provisioned: no unavailable flag; GITHUB_USER forced" "$(cat "$W/log.py")" "GITHUB_USER=kevinpinscoe"
+check "provisioned: no unavailable flag; GITHUB_USER forced; brokered" "$(cat "$W/log.py" | tr '\n' ' ')" "GITHUB_USER=kevinpinscoe WHATDIDI_BROKERED=1 "
 
 echo "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]

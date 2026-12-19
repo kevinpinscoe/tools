@@ -481,6 +481,13 @@ def get_gitea_token():
     token = credential_from_parzival("WHATDIDI_GITEA_ENV_FILE")
     if token:
         return token
+    # KSA-358 F5: on the brokered Linux path (the what-did-i wrapper ran us under
+    # Parzival) the only accepted Gitea credential is Parzival's; never fall back to
+    # an ambient session token. Gitea is then reported unavailable (gitea_ok=false).
+    if ON_LINUX and os.environ.get("WHATDIDI_BROKERED") == "1":
+        print("Warning: Parzival delivered no Gitea credential; not falling back to an "
+              "ambient OpenBao token", file=sys.stderr)
+        return None
     if ON_WORK_MACBOOK:
         return gitea_token_restricted()
 

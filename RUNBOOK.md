@@ -2688,11 +2688,12 @@ No configuration files are needed beyond the standard tool authentication:
 - **Linux:** the `what-did-i` AppRole and the `what-did-i-github` profile must be provisioned
   (see *GitHub credential* above). Native `gh auth` is not used and must not be restored for this
   job. **macOS:** `gh` on `PATH` must be able to call `gh api /user`.
-- The Gitea token must be retrievable from OpenBao:
-  `bao kv get -field=token -mount=app gitea`. This requires a valid vault token
-  at the host-appropriate path (`~/.vault-token` on work-macbook/mac-container,
-  `~/.environment/.vault-token` elsewhere — see the Gitea note above). There is
-  no on-disk *token* fallback beyond that vault token itself.
+- **Gitea, Linux:** delivered only by `parzival exec --as what-did-i what-did-i-gitea` (KSA-23).
+  On that brokered path (`WHATDIDI_BROKERED=1`, set by the wrapper) there is **no** fallback to an
+  ambient OpenBao session token (KSA-358 F5): if Parzival delivers nothing, Gitea is reported
+  unavailable (`gitea_ok=false`). The FLDW's ambient `~/.environment/.vault-token` was retired by
+  PARZIVAL-2 and is not a prerequisite. **work-macbook:** `work-ai-bao` (AI-85). The session-token
+  fallback remains only for a direct, unbrokered run on a host that still has its own token.
 
 **`BAO_BIN`** — the `bao` binary is located via `$BAO_BIN`, then
 `shutil.which("bao")`, then `~/.local/bin/bao`. The fallback matters: systemd's
