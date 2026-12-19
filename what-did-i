@@ -57,7 +57,8 @@ if [ "$(uname -s)" != Darwin ] && command -v parzival >/dev/null 2>&1; then
   CFG="${PARZIVAL_CONFIG_HOME:-$HOME/.config/parzival}"
   ROLE=what-did-i
   # Never let an inherited GitHub token or config reach gh (KSA-358 D3).
-  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_CONFIG_DIR
+  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_CONFIG_DIR GH_HOST GH_BIN
+  export GITHUB_USER=kevinpinscoe   # the account the workload PAT belongs to; never taken from the caller
   if [ ! -f "$CFG/$ROLE.role-id" ] || [ ! -f "$CFG/$ROLE.cred" ]; then
     echo "what-did-i: the $ROLE AppRole is not provisioned ($CFG/$ROLE.role-id, $CFG/$ROLE.cred); GitHub will be reported UNAVAILABLE" >&2
     exec env WHATDIDI_GITHUB_UNAVAILABLE="the $ROLE AppRole is not provisioned on this host" \
