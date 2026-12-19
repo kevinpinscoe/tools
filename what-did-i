@@ -28,9 +28,23 @@ case "$(uname -s)" in
   *)      echo "what-did-i: unsupported OS '$(uname -s)'" >&2; exit 1 ;;
 esac
 
-# Deliver the Gitea token via parzival (identity what-did-i, KSA-23) when
-# that AppRole is provisioned on this host; otherwise the .py's own
-# VAULT_TOKEN_FILE fallback still applies.
+# Linux: credentials come only from Parzival, one profile per forge, both as identity what-did-i.
+#
+#   Gitea (KSA-23):   parzival exec --as what-did-i what-did-i-gitea, on the host's default
+#                     parzival AppRole (~/.config/parzival/openbao.json), unchanged.
+#   GitHub (KSA-358): parzival exec --as what-did-i what-did-i-github, on the dedicated what-did-i
+#                     AppRole (~/.config/parzival/what-did-i.role-id and what-did-i.cred), which
+#                     reads only app/what-did-i-github. The profile renders a gh hosts.yml into a
+#                     RAM-backed GH_CONFIG_DIR, and the .py runs /usr/bin/gh explicitly against it.
+#
+# The GitHub exec is nested inside the Gitea one, and its PARZIVAL_OPENBAO_* variables are set
+# only on the inner call, so the Gitea fetch keeps the default AppRole and the GitHub fetch uses
+# only the dedicated one. A workload credential, never a human's or an agent's (KSA-358 D1).
+#
+# Fail closed. If the what-did-i AppRole files are missing, the .py runs with no GitHub credential,
+# writes the note with GitHub marked UNAVAILABLE and exits non-zero. If Parzival cannot fetch the
+# token, the inner exec fails and so does the run. There is no fallback to ~/.config/gh, to
+# run-as-kevin.sh, to the agents' github-pr-kevinpinscoe profile, or to ~/private-tools/gh.
 #
 # Not on work-macbook (AI-85). There is no what-did-i AppRole or
 # what-did-i-gitea profile there, and this call sets no PARZIVAL_OPENBAO_AUTH,
@@ -39,7 +53,26 @@ esac
 # administrator's (POE-43). The .py reads app/gitea there through work-ai-bao,
 # with the restricted Work-AI token only.
 if [ "$(uname -s)" != Darwin ] && command -v parzival >/dev/null 2>&1; then
-  exec parzival exec --as what-did-i what-did-i-gitea -- python3 "$SCRIPT_DIR/what-did-i-accomplish-today.py" "$@"
+  PY="$SCRIPT_DIR/what-did-i-accomplish-today.py"
+  CFG="${PARZIVAL_CONFIG_HOME:-$HOME/.config/parzival}"
+  ROLE=what-did-i
+  # Never let an inherited GitHub token or config reach gh (KSA-358 D3).
+  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_CONFIG_DIR GH_HOST GH_BIN
+  export GITHUB_USER=kevinpinscoe   # the account the workload PAT belongs to; never taken from the caller
+  export WHATDIDI_BROKERED=1          # the .py accepts only Parzival-delivered credentials (no ambient fallback)
+  if [ ! -f "$CFG/$ROLE.role-id" ] || [ ! -f "$CFG/$ROLE.cred" ]; then
+    echo "what-did-i: the $ROLE AppRole is not provisioned ($CFG/$ROLE.role-id, $CFG/$ROLE.cred); GitHub will be reported UNAVAILABLE" >&2
+    exec env WHATDIDI_GITHUB_UNAVAILABLE="the $ROLE AppRole is not provisioned on this host" \
+      parzival exec --as what-did-i what-did-i-gitea -- python3 "$PY" "$@"
+  fi
+  exec parzival exec --as what-did-i what-did-i-gitea -- \
+    env -u BAO_TOKEN \
+      PARZIVAL_OPENBAO_AUTH=approle \
+      PARZIVAL_OPENBAO_ROLE_ID="$(cat "$CFG/$ROLE.role-id")" \
+      PARZIVAL_OPENBAO_SECRET_ID_PROVIDER=systemd-creds-user \
+      PARZIVAL_OPENBAO_SECRET_ID_FILE="$CFG/$ROLE.cred" \
+      PARZIVAL_OPENBAO_SECRET_ID_NAME="$ROLE" \
+      parzival exec --as what-did-i what-did-i-github -- python3 "$PY" "$@"
 fi
 
 # Apple's python3 on macOS, never another from PATH and with no fallback: other Python binaries on

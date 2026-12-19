@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -81,10 +82,87 @@ ON_WORK_MACBOOK = sys.platform == "darwin"
 WORK_AI_BAO = os.path.expanduser(
     "~/Projects/private/secrets-management/scripts/work-ai-bao"
 )
-# Same reasoning as BAO_BIN. gh currently lives in /usr/bin, which the timer's
-# PATH does include, so a bare "gh" happens to work today — but that is luck, not
-# design, and it is exactly how the bao breakage went unnoticed. Resolve it.
-GH_BIN = os.environ.get("GH_BIN") or shutil.which("gh") or "/usr/bin/gh"
+# GitHub (KSA-358). On Linux the credential is a dedicated, read-only workload PAT
+# (app/what-did-i-github) that the `what-did-i` wrapper delivers through
+# `parzival exec --as what-did-i what-did-i-github`: a gh hosts.yml in a RAM-backed
+# GH_CONFIG_DIR. The real gh is run by its full path, never through ~/private-tools/gh,
+# whose routing is for humans and agents, and never with ~/.config/gh, GH_TOKEN or
+# GITHUB_TOKEN. With no brokered GH_CONFIG_DIR, GitHub is reported UNAVAILABLE and
+# gh is not run at all (fail closed). macOS keeps its previous behaviour: gh from PATH.
+ON_LINUX = sys.platform.startswith("linux")
+GH_BIN = os.environ.get("GH_BIN") or (
+    "/usr/bin/gh" if ON_LINUX else (shutil.which("gh") or "/usr/bin/gh")
+)
+# Ambient GitHub settings that would let gh use something other than the brokered
+# hosts.yml. Stripped on Linux only: macOS keeps its previous behaviour, where gh
+# inherits the environment unchanged (KSA-358 F3).
+_GH_AMBIENT_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+                    "GH_HOST")
+# Parzival's exec runtime directories (KTA-129): $XDG_RUNTIME_DIR/parzival/run-<hex>, or
+# /dev/shm/parzival-<uid>/run-<hex> when XDG_RUNTIME_DIR is unset (a system unit).
+_RUN_DIR_RE = re.compile(r"run-[0-9a-f]{8,}")
+GH_TIMEOUT = int(os.environ.get("WHATDIDI_GH_TIMEOUT", "60"))
+EVENTS_MAX_PAGES = 10      # GitHub serves at most 300 events (3 pages of 100); 10 is a guard
+COMMITS_MAX_PAGES = 10     # up to 1,000 commits per repository per day before "truncated"
+
+
+class GitHubUnavailable(Exception):
+    """GitHub could not be read, so the GitHub section of the note is incomplete."""
+
+
+def github_credential_problem():
+    """Return why no brokered GitHub credential is usable (Linux), or None."""
+    if not ON_LINUX:
+        return None
+    reason = os.environ.get("WHATDIDI_GITHUB_UNAVAILABLE")
+    if reason:
+        return reason
+    cfg = os.environ.get("GH_CONFIG_DIR", "")
+    if not cfg:
+        return "no brokered GitHub credential (GH_CONFIG_DIR is not set; run through the what-did-i wrapper)"
+    real = os.path.realpath(cfg)
+    if not parzival_runtime_dir(real):
+        return (f"GH_CONFIG_DIR ({cfg}) is not a Parzival exec runtime directory; "
+                "only the what-did-i-github profile's rendered directory is accepted")
+    hosts = os.path.join(real, "hosts.yml")
+    if not os.path.isfile(hosts):
+        return "the brokered GH_CONFIG_DIR holds no hosts.yml"
+    try:
+        with open(hosts) as fh:
+            top = [ln.split(":", 1)[0] for ln in fh if ln.strip() and not ln[0].isspace()
+                   and not ln.lstrip().startswith("#")]
+    except OSError:
+        return "the brokered hosts.yml is unreadable"
+    if top != ["github.com"]:
+        return "the brokered hosts.yml must configure github.com and nothing else"
+    return None
+
+
+def parzival_runtime_dir(real):
+    """True when `real` is a Parzival exec runtime directory owned by this user."""
+    parent, leaf = os.path.split(real)
+    if not _RUN_DIR_RE.fullmatch(leaf):
+        return False
+    roots = [f"/dev/shm/parzival-{os.getuid()}"]
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    if xdg:
+        roots.append(os.path.join(os.path.realpath(xdg), "parzival"))
+    if parent not in roots:
+        return False
+    try:
+        st = os.stat(real)
+    except OSError:
+        return False
+    return st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0
+
+
+def gh_env():
+    """The environment gh runs with: sanitised on Linux, inherited unchanged on macOS."""
+    if not ON_LINUX:
+        return None   # subprocess inherits os.environ, as before KSA-358
+    env = {k: v for k, v in os.environ.items() if k not in _GH_AMBIENT_VARS}
+    env.update({"GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"})
+    return env
 
 # How long to wait for OpenBao to actually serve before giving up on Gitea.
 # openbao.service is Type=oneshot and returns as soon as `docker compose up -d`
@@ -110,17 +188,82 @@ def date_bounds(target: date):
     return since, until
 
 
-def run_gh(path, jq_filter=None):
-    cmd = [GH_BIN, "api", path]
-    if jq_filter:
-        cmd += ["--jq", jq_filter]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        return None
+class GhResult:
+    """One `gh api -i` call: HTTP status, headers, parsed body, and a failure reason."""
+
+    def __init__(self, status=0, headers=None, data=None, error=""):
+        self.status, self.headers, self.data, self.error = status, headers or {}, data, error
+
+    @property
+    def ok(self):
+        return not self.error
+
+
+def run_gh(path):
+    """Run `gh api -i <path>` and classify the answer (KSA-358 F2).
+
+    Never raises. A non-2xx status, a rate limit, a timeout, an unreadable body or a
+    gh that cannot run each come back with .error set, so a caller can tell a normal
+    end of pagination from a failure on any page.
+    """
     try:
-        return json.loads(result.stdout)
+        result = subprocess.run([GH_BIN, "api", "-i", path], capture_output=True, text=True,
+                                env=gh_env(), timeout=GH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return GhResult(error=f"timed out after {GH_TIMEOUT}s")
+    except OSError as exc:
+        return GhResult(error=f"could not run {GH_BIN}: {exc.__class__.__name__}")
+    head, _, body = result.stdout.replace("\r\n", "\n").partition("\n\n")
+    lines = head.split("\n")
+    try:
+        status = int(lines[0].split()[1])
+    except (IndexError, ValueError):
+        return GhResult(error="no HTTP response from gh")
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    try:
+        data = json.loads(body) if body.strip() else None
     except json.JSONDecodeError:
-        return None
+        data = None
+    if status == 429 or (status == 403 and headers.get("x-ratelimit-remaining") == "0"):
+        return GhResult(status, headers, data, f"rate limited (HTTP {status})")
+    if not 200 <= status < 300:
+        return GhResult(status, headers, data, f"HTTP {status}")
+    if result.returncode != 0:
+        return GhResult(status, headers, data, f"gh exited {result.returncode}")
+    if data is None:
+        return GhResult(status, headers, data, "unreadable response body")
+    return GhResult(status, headers, data)
+
+
+def _events_pagination_limit(res):
+    """True for GitHub's documented end of the events feed: HTTP 422 past its 300-event cap."""
+    msg = res.data.get("message", "") if isinstance(res.data, dict) else ""
+    return res.status == 422 and "pagination is limited" in msg.lower()
+
+
+def github_probe():
+    """Authenticate to GitHub with `gh api -i /user`.
+
+    Returns (login, token_expiry); token_expiry is the PAT's
+    github-authentication-token-expiration header, or "" when GitHub sends none.
+    Raises GitHubUnavailable when there is no usable credential or GitHub refuses it.
+    """
+    problem = github_credential_problem()
+    if problem:
+        raise GitHubUnavailable(problem)
+    res = run_gh("/user")
+    if not res.ok:
+        raise GitHubUnavailable(f"GitHub authentication failed ({res.error})")
+    login = res.data.get("login", "") if isinstance(res.data, dict) else ""
+    if not login:
+        raise GitHubUnavailable("GitHub /user returned no login")
+    # The workload PAT belongs to GITHUB_USER; any other account is the wrong credential.
+    if ON_LINUX and login != GITHUB_USER:
+        raise GitHubUnavailable(f"GitHub /user is {login!r}, expected {GITHUB_USER!r}")
+    return login, res.headers.get("github-authentication-token-expiration", "")
 
 
 def gitea_get(path, token, params=None):
@@ -136,34 +279,78 @@ def gitea_get(path, token, params=None):
 
 
 def get_github_commits(since, until):
-    """Find today's commits on GitHub via the Events API + per-repo commits API."""
+    """Find the day's commits on GitHub via the Events API + per-repo commits API.
+
+    Returns (commits_by_repo, problems). problems lists every reason the result may be
+    incomplete; what was read is kept either way (KSA-358 F2). Raises GitHubUnavailable
+    only when the first events page cannot be read, since then nothing is known.
+    """
     today_prefix = since[:10]
     repos_today = set()
+    problems = []
 
-    # Page until the feed is exhausted. GitHub caps this resource at 300 events
-    # (it returns HTTP 422 from page 4), so this is at most three calls.
-    #
-    # Do NOT early-exit on "this page's oldest event predates the target". The
-    # feed is not strictly ordered — a single stray old event on page 1 (there is
-    # one from 2026-05-05) ended the loop immediately, so any day whose events had
-    # scrolled onto page 2+ silently reported zero GitHub commits.
-    for page in range(1, 11):
-        events = run_gh(f"/users/{GITHUB_USER}/events?per_page=100&page={page}")
-        if not events:
+    # Page until the feed ends. It ends normally with a short or empty page, or with
+    # GitHub's HTTP 422 "pagination is limited" past its 300-event cap; anything else
+    # (another status, a rate limit, a timeout, an unreadable body) on ANY page is a
+    # failure. Do NOT early-exit on "this page's oldest event predates the target": the
+    # feed is not strictly ordered (a stray 2026-05-05 event on page 1 once hid page 2+).
+    oldest, capped, ended = None, False, False
+    for page in range(1, EVENTS_MAX_PAGES + 1):
+        res = run_gh(f"/users/{GITHUB_USER}/events?per_page=100&page={page}")
+        if page > 1 and _events_pagination_limit(res):
+            capped = ended = True
             break
-        for ev in events:
+        if not res.ok or not isinstance(res.data, list):
+            reason = res.error or "unexpected response shape"
+            if page == 1:
+                raise GitHubUnavailable(f"could not read the GitHub events feed ({reason})")
+            problems.append(f"events feed page {page} failed ({reason}); later activity may be missing")
+            ended = True
+            break
+        for ev in res.data:
             created = ev.get("created_at", "")
+            if created and (oldest is None or created < oldest):
+                oldest = created
             if ev.get("type") == "PushEvent" and created.startswith(today_prefix):
                 repos_today.add(ev["repo"]["name"])
+        if len(res.data) < 100:
+            ended = True
+            break
+    if not ended:
+        capped = True
+    # Coverage: the feed reaches back only 300 events and 90 days. If it stopped at the
+    # 300-event cap while its oldest event is still after the start of the day, that
+    # day's earlier pushes are out of reach; a day older than 90 days is never covered.
+    if capped and (oldest is None or oldest > since):
+        problems.append(f"events feed truncated at GitHub's 300-event limit; its oldest event "
+                        f"({oldest or 'none'}) is after {since}")
+    if since[:10] < (date.today() - timedelta(days=90)).isoformat():
+        problems.append("the GitHub events feed covers only the last 90 days")
 
-    jq = '[.[] | {sha: .sha[:7], message: (.commit.message | split("\\n")[0]), date: .commit.committer.date, author: .commit.author.email}]'
     commits_by_repo = {}
     for repo in sorted(repos_today):
-        path = f"/repos/{repo}/commits?since={since}&until={until}&author={GITHUB_USER}&per_page=100"
-        data = run_gh(path, jq_filter=jq)
-        if data:
-            commits_by_repo[repo] = data
-    return commits_by_repo
+        found = []
+        for page in range(1, COMMITS_MAX_PAGES + 1):
+            res = run_gh(f"/repos/{repo}/commits?since={since}&until={until}"
+                         f"&author={GITHUB_USER}&per_page=100&page={page}")
+            if not res.ok or not isinstance(res.data, list):
+                problems.append(f"{repo}: commits page {page} failed ({res.error or 'unexpected response shape'})")
+                break
+            for c in res.data:
+                commit = c.get("commit", {})
+                found.append({
+                    "sha": c.get("sha", "")[:7],
+                    "message": (commit.get("message") or "").split("\n")[0],
+                    "date": (commit.get("committer") or {}).get("date", ""),
+                    "author": (commit.get("author") or {}).get("email", ""),
+                })
+            if len(res.data) < 100:
+                break
+        else:
+            problems.append(f"{repo}: more than {COMMITS_MAX_PAGES * 100} commits; list truncated")
+        if found:
+            commits_by_repo[repo] = found
+    return commits_by_repo, problems
 
 
 def get_gitea_commits(token, since, until):
@@ -294,6 +481,13 @@ def get_gitea_token():
     token = credential_from_parzival("WHATDIDI_GITEA_ENV_FILE")
     if token:
         return token
+    # KSA-358 F5: on the brokered Linux path (the what-did-i wrapper ran us under
+    # Parzival) the only accepted Gitea credential is Parzival's; never fall back to
+    # an ambient session token. Gitea is then reported unavailable (gitea_ok=false).
+    if ON_LINUX and os.environ.get("WHATDIDI_BROKERED") == "1":
+        print("Warning: Parzival delivered no Gitea credential; not falling back to an "
+              "ambient OpenBao token", file=sys.stderr)
+        return None
     if ON_WORK_MACBOOK:
         return gitea_token_restricted()
 
@@ -361,7 +555,8 @@ def format_date(raw):
         return raw[:16]
 
 
-def build_markdown(target: date, github_commits, gitea_commits):
+def build_markdown(target: date, github_commits, gitea_commits, github_problem=None,
+                   github_problems=()):
     label = "today" if target == date.today() else target.isoformat()
     lines = [
         "---",
@@ -381,13 +576,20 @@ def build_markdown(target: date, github_commits, gitea_commits):
     no_commits = f"*(no commits {label})*\n"
 
     lines.append("### GitHub\n")
+    if github_problem:
+        lines.append(f"> **GitHub UNAVAILABLE — this section is incomplete.** {github_problem}\n")
+    if github_problems:
+        lines.append("> **GitHub INCOMPLETE — some activity may be missing:**")
+        for problem in github_problems:
+            lines.append(f"> - {problem}")
+        lines.append("")
     if github_commits:
         for repo, commits in sorted(github_commits.items()):
             lines.append(f"#### {repo}\n")
             for c in commits:
                 lines.append(f"- `{c['sha']}` {c['message']} ({format_date(c['date'])})")
             lines.append("")
-    else:
+    elif not github_problem:
         lines.append(no_commits)
 
     lines.append(f"### Gitea ({GITEA_HOST.replace('https://', '')})\n")
@@ -427,17 +629,29 @@ def parse_iso_date(arg):
 
 
 def write_run_marker(target: date, out_path, github_ok, gitea_ok,
-                     github_commits, gitea_commits):
-    """Record the outcome of this run for the monitoring check to assert against."""
+                     github_commits, gitea_commits, github_complete=None,
+                     github_error="", github_token_expires="", github_login=""):
+    """Record the outcome of this run for the monitoring check to assert against.
+
+    github_token_expires is the workload PAT's expiry as GitHub reports it; it is read
+    by ~/admin/check-github-token-expiry (KSA-358). It is a date, never a credential.
+    """
     marker = {
         "date": target.isoformat(),
         "output_file": out_path,
         "output_bytes": os.path.getsize(out_path) if os.path.exists(out_path) else 0,
         "github_ok": github_ok,
+        "github_complete": github_ok if github_complete is None else github_complete,
+        "github_error": github_error,
+        "github_token_expires": github_token_expires,
+        "github_login": github_login,
         "gitea_ok": gitea_ok,
         "github_commits": sum(len(v) for v in github_commits.values()),
         "gitea_commits": sum(len(v) for v in gitea_commits.values()),
         "written_at": datetime.now(timezone.utc).isoformat(),
+        # systemd's id for this execution (empty outside systemd): lets the acceptance
+        # harness prove the marker came from the run it started (KSA-358 F5).
+        "invocation_id": os.environ.get("INVOCATION_ID", ""),
     }
     os.makedirs(os.path.dirname(RUN_MARKER), exist_ok=True)
     with open(RUN_MARKER, "w") as fh:
@@ -471,7 +685,17 @@ def main():
     since, until = date_bounds(target)
 
     print(f"Fetching GitHub commits for {target.isoformat()}...", file=sys.stderr)
-    github_commits = get_github_commits(since, until)
+    github_commits, github_problems = {}, []
+    github_problem, github_expiry, github_ok, github_login = None, "", False, ""
+    try:
+        github_login, github_expiry = github_probe()
+        github_ok = True
+        github_commits, github_problems = get_github_commits(since, until)
+    except GitHubUnavailable as exc:
+        github_problem = str(exc)
+        print(f"Error: GitHub UNAVAILABLE: {github_problem}", file=sys.stderr)
+    for problem in github_problems:
+        print(f"Error: GitHub INCOMPLETE: {problem}", file=sys.stderr)
 
     token = get_gitea_token()
 
@@ -488,19 +712,28 @@ def main():
             file=sys.stderr,
         )
 
-    content = build_markdown(target, github_commits, gitea_commits)
+    content = build_markdown(target, github_commits, gitea_commits, github_problem,
+                             github_problems)
 
     out_path = write_output(target, content)
 
     # Reachability probes, not commit counts: an empty report is ambiguous on its
     # own — a quiet day and a broken credential both produce zero commits.
-    github_ok = run_gh("/user") is not None
+    github_complete = github_ok and not github_problem and not github_problems
     gitea_ok = bool(token) and gitea_get("/user", token) is not None
-    write_run_marker(target, out_path, github_ok, gitea_ok,
-                     github_commits, gitea_commits)
+    github_error = github_problem or "; ".join(github_problems)
+    write_run_marker(target, out_path, github_ok and not github_problem, gitea_ok,
+                     github_commits, gitea_commits, github_complete=github_complete,
+                     github_error=github_error, github_token_expires=github_expiry,
+                     github_login=github_login)
 
     print(f"\nWritten to: {out_path}\n", file=sys.stderr)
     print(content)
+
+    # KSA-358: an incomplete GitHub section is a failed run on Linux, so systemd and
+    # sentinel see it, not only check-what-did-i. macOS keeps exiting 0, as before.
+    if ON_LINUX and not github_complete:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
