@@ -103,6 +103,8 @@ _GH_AMBIENT_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_E
 _RUN_DIR_RE = re.compile(r"run-[0-9a-f]{8,}")
 GH_TIMEOUT = int(os.environ.get("WHATDIDI_GH_TIMEOUT", "60"))
 EVENTS_MAX_PAGES = 10      # GitHub serves at most 300 events (3 pages of 100); 10 is a guard
+EVENTS_CAP = 300           # GitHub's documented events-feed limit (KSA-358 R2-2)
+EVENTS_COVERAGE_TAIL = 10  # coverage is judged on the feed's last 10 events, not one stray event
 COMMITS_MAX_PAGES = 10     # up to 1,000 commits per repository per day before "truncated"
 
 
@@ -294,7 +296,9 @@ def get_github_commits(since, until):
     # (another status, a rate limit, a timeout, an unreadable body) on ANY page is a
     # failure. Do NOT early-exit on "this page's oldest event predates the target": the
     # feed is not strictly ordered (a stray 2026-05-05 event on page 1 once hid page 2+).
-    oldest, capped, ended = None, False, False
+    # Events are kept in feed order: coverage is judged from where the feed ENDS, never
+    # from the oldest timestamp seen anywhere in it (R2-2).
+    feed_times, capped, ended = [], False, False
     for page in range(1, EVENTS_MAX_PAGES + 1):
         res = run_gh(f"/users/{GITHUB_USER}/events?per_page=100&page={page}")
         if page > 1 and _events_pagination_limit(res):
@@ -309,21 +313,28 @@ def get_github_commits(since, until):
             break
         for ev in res.data:
             created = ev.get("created_at", "")
-            if created and (oldest is None or created < oldest):
-                oldest = created
+            feed_times.append(created)
             if ev.get("type") == "PushEvent" and created.startswith(today_prefix):
                 repos_today.add(ev["repo"]["name"])
         if len(res.data) < 100:
             ended = True
             break
-    if not ended:
+    # The cap is recognised by the number of events retrieved, not only by the 422: GitHub
+    # may instead answer page 4 with an empty page, which looks like a normal end (R2-2).
+    if not ended or len(feed_times) >= EVENTS_CAP:
         capped = True
-    # Coverage: the feed reaches back only 300 events and 90 days. If it stopped at the
-    # 300-event cap while its oldest event is still after the start of the day, that
-    # day's earlier pushes are out of reach; a day older than 90 days is never covered.
-    if capped and (oldest is None or oldest > since):
-        problems.append(f"events feed truncated at GitHub's 300-event limit; its oldest event "
-                        f"({oldest or 'none'}) is after {since}")
+    # Coverage: the feed reaches back only 300 events and 90 days. A capped feed covers the
+    # day only if its END is at or before the start of the day. The end is the NEWEST of the
+    # last EVENTS_COVERAGE_TAIL events in feed order, so one isolated, out-of-order older
+    # event (anywhere, including the very last) cannot prove coverage. A day older than 90
+    # days is never covered.
+    if capped:
+        tail = [t for t in feed_times[-EVENTS_COVERAGE_TAIL:] if t]
+        reached = max(tail) if tail else None
+        if reached is None or reached > since:
+            problems.append(f"events feed truncated at GitHub's {EVENTS_CAP}-event limit after "
+                            f"{len(feed_times)} events; it reaches back only to {reached or 'nothing'}, "
+                            f"after {since}")
     if since[:10] < (date.today() - timedelta(days=90)).isoformat():
         problems.append("the GitHub events feed covers only the last 90 days")
 
@@ -589,8 +600,11 @@ def build_markdown(target: date, github_commits, gitea_commits, github_problem=N
             for c in commits:
                 lines.append(f"- `{c['sha']}` {c['message']} ({format_date(c['date'])})")
             lines.append("")
-    elif not github_problem:
+    elif not github_problem and not github_problems:
         lines.append(no_commits)
+    elif github_problems:
+        # Coverage is incomplete: never claim a quiet day (R2-2).
+        lines.append("*(none found in the part of GitHub's activity that could be read)*\n")
 
     lines.append(f"### Gitea ({GITEA_HOST.replace('https://', '')})\n")
     if gitea_commits:

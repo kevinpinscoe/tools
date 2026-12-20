@@ -2577,7 +2577,10 @@ Date: YYYY-MM-DD
 - `<sha>` <commit message> (YYYY-MM-DD HH:MM)
 ```
 
-Sections show "*(no commits today)*" (or "*(no commits yesterday)*") when nothing was found.
+Sections show "*(no commits today)*" (or "*(no commits yesterday)*") when nothing was found and
+coverage is complete. When GitHub coverage is incomplete, the GitHub section shows the INCOMPLETE
+reasons and, if nothing was found, "*(none found in the part of GitHub's activity that could be
+read)*", never "no commits" (KSA-358 R2-2).
 
 ### Behavior
 
@@ -2605,7 +2608,7 @@ Sections show "*(no commits today)*" (or "*(no commits yesterday)*") when nothin
 }
 ```
 
-`github_ok` / `gitea_ok` are **reachability probes** (`gh api /user` and Gitea `/user`), not commit counts — a quiet day and a broken credential both produce zero commits, so counts cannot tell them apart. `~/admin/check-what-did-i/` asserts against these flags. `github_complete` is false when any GitHub read failed or coverage cannot be proven, and `github_error` lists every reason (KSA-358 F2): a failed, rate-limited, timed-out or unreadable response on **any** events or commits page (page 2 onward included); the events feed stopping at GitHub's 300-event cap while its oldest event is still after the start of the day; a day older than the feed's 90-day window; or a repository with more than 1,000 commits that day. What was read before the failure stays in the note. The feed's normal end — a short or empty page, or the HTTP 422 "pagination is limited" past the cap — is not a failure. `github_login` is the account `/user` returned (on Linux it must be `kevinpinscoe`), and `invocation_id` is systemd's `INVOCATION_ID` for the run (empty outside systemd), which the acceptance harness matches against the unit it started. `github_token_expires` is the workload PAT's expiry from GitHub's `github-authentication-token-expiration` header (a date, never the token); `~/admin/check-github-token-expiry` reads it (KSA-358).
+`github_ok` / `gitea_ok` are **reachability probes** (`gh api /user` and Gitea `/user`), not commit counts — a quiet day and a broken credential both produce zero commits, so counts cannot tell them apart. `~/admin/check-what-did-i/` asserts against these flags. `github_complete` is false when any GitHub read failed or coverage cannot be proven, and `github_error` lists every reason (KSA-358 F2): a failed, rate-limited, timed-out or unreadable response on **any** events or commits page (page 2 onward included); the events feed stopping at GitHub's 300-event cap without reaching the start of the day (R2-2: the cap is recognised by the number of events retrieved, so three full pages followed by an empty page count as capped, not only a 422 on page 4; and "reaching the start of the day" is judged from the feed's end, the newest of its last 10 events in feed order, so one isolated out-of-order older event cannot prove coverage); a day older than the feed's 90-day window; or a repository with more than 1,000 commits that day. What was read before the failure stays in the note. The feed's normal end — a short or empty page, or the HTTP 422 "pagination is limited" past the cap — is not a failure. `github_login` is the account `/user` returned (on Linux it must be `kevinpinscoe`), and `invocation_id` is systemd's `INVOCATION_ID` for the run (empty outside systemd), which the acceptance harness matches against the unit it started. `github_token_expires` is the workload PAT's expiry from GitHub's `github-authentication-token-expiration` header (a date, never the token); `~/admin/check-github-token-expiry` reads it (KSA-358).
 
 **GitHub credential (Linux, KSA-358).** GitHub is read with a dedicated, read-only, fine-grained
 workload PAT, OpenBao `app/what-did-i-github`, never with a human's or an AI agent's credential:
@@ -2629,8 +2632,9 @@ workload PAT, OpenBao `app/what-did-i-github`, never with a human's or an AI age
 - macOS is unchanged: gh from `PATH` (the `~/private-tools/gh` wrapper there) with its
   environment inherited untouched, `GH_TOKEN` included (KSA-358 F3); an incomplete GitHub section
   is shown in the note but still exits 0.
-- Tests: `bash tests/what-did-i-github.test.sh` (hermetic; 99 checks, including every-page failures, 401/403 denial,
-  rate limits, timeouts, normal pagination end, truncation and the macOS environment).
+- Tests: `bash tests/what-did-i-github.test.sh` (hermetic; 118 checks, including every-page failures, 401/403 denial,
+  rate limits, timeouts, normal pagination end, truncation (422 or an empty page 4 after 300 events,
+  an isolated old event), "no commits" suppressed when incomplete, and the macOS environment).
 
 Provisioning, the PAT's exact settings and Kevin's steps:
 `~/Projects/private/parzival-k-fed-config/provisioning/what-did-i-github.md`.
@@ -2642,9 +2646,9 @@ to retrieve the commit details. Only repos that actually had a push that day inc
 a second API call; the other ~900+ repos are never queried.
 
 > **Backfill horizon.** GitHub caps this feed at **300 events** — page 4 returns
-> HTTP 422 — so repo discovery only reaches as far back as those 300 events span.
+> HTTP 422 or an empty page — so repo discovery only reaches as far back as those 300 events span.
 > At current activity that is roughly two weeks. Backfilling a day older than the
-> horizon yields `*(no commits …)*` under GitHub even though the commits exist;
+> horizon is reported as GitHub INCOMPLETE (events feed truncated) and exits 1;
 > Gitea has no equivalent limit and backfills correctly at any depth. Before
 > re-running an old day, compare commit SHAs against the existing note — a
 > regeneration past the horizon will drop GitHub commits the note already holds.

@@ -21,6 +21,8 @@ T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "  ok   $1"; else FAIL=$((FAIL+1)); echo "  FAIL $1: got '$2', wanted '$3'"; fi; }
 has()   { if grep -q -- "$2" "$3" 2>/dev/null; then PASS=$((PASS+1)); echo "  ok   $1"; else FAIL=$((FAIL+1)); echo "  FAIL $1: '$2' not in $3"; fi; }
+ok()    { PASS=$((PASS+1)); echo "  ok   $1"; }
+bad()   { FAIL=$((FAIL+1)); echo "  FAIL $1"; }
 lacks() { if grep -q -- "$2" "$3" 2>/dev/null; then FAIL=$((FAIL+1)); echo "  FAIL $1: '$2' found in $3"; else PASS=$((PASS+1)); echo "  ok   $1"; fi; }
 
 DAY=$(date -d yesterday +%F)          # inside GitHub's 90-day events window
@@ -74,6 +76,23 @@ if path.startswith("/users/kevinpinscoe/events"):
         if page > 3: out(422, {"message": "In order to keep the API fast for everyone, pagination is limited for this resource."})
         t = "2000-01-01T00:00:00Z" if sc == "cap-covered" and page == 3 else f"{day}T23:00:00Z"
         out(200, ([push("kevinpinscoe/private-x", f"{day}T22:00:00Z")] if page == 1 else []) + filler(t, 100 - (page == 1)))
+    # R2-2: the 300-event cap reached without a 422 -- three full pages, then an EMPTY page 4
+    if sc in ("cap-empty4", "cap-empty4-covered"):
+        if page > 3: out(200, [])
+        t = "2000-01-01T00:00:00Z" if sc == "cap-empty4-covered" and page == 3 else f"{day}T23:00:00Z"
+        out(200, ([push("kevinpinscoe/private-x", f"{day}T22:00:00Z")] if page == 1 else []) + filler(t, 100 - (page == 1)))
+    # R2-2: capped feed whose only old event is an isolated, out-of-order one (mid-feed or last)
+    if sc in ("cap-stray-mid", "cap-stray-end"):
+        if page > 3: out(422, {"message": "In order to keep the API fast for everyone, pagination is limited for this resource."})
+        evs = ([push("kevinpinscoe/private-x", f"{day}T22:00:00Z")] if page == 1 else []) + filler(f"{day}T23:00:00Z", 100 - (page == 1))
+        stray = {"type": "WatchEvent", "created_at": "2000-01-01T00:00:00Z", "repo": {"name": "x/y"}}
+        if sc == "cap-stray-mid" and page == 1: evs[50] = stray
+        if sc == "cap-stray-end" and page == 3: evs[-1] = stray
+        out(200, evs)
+    # R2-2: incomplete AND no push found: page 1 has no PushEvent, page 2 fails
+    if sc == "nopush-fail2":
+        if page == 1: out(200, filler(f"{day}T20:00:00Z", 100))
+        fail("500")
 if path.startswith("/repos/kevinpinscoe/private-x/commits"):
     sc = os.environ.get("STUB_COMMITS", "ok")
     def one(i): return {"sha": f"abc{i:04d}fff", "commit": {"message": f"work {i}\nbody", "committer": {"date": f"{day}T15:00:00Z"}, "author": {"email": "k@example.invalid"}}}
@@ -195,6 +214,28 @@ run_py many GH_CONFIG_DIR="$(brokered_dir many)" STUB_COMMITS=many
 check "more commits than the page cap: non-zero" "$(rc many)" 1
 has   "note says the commit list was truncated" "list truncated" "$NOTE"
 check "commits read before the cap are kept" "$(mk github_commits)" 1000
+
+echo "8b. R2-2: coverage judged by events retrieved, not by a 422 or one stray event"
+run_py e4 GH_CONFIG_DIR="$(brokered_dir e4)" STUB_EVENTS=cap-empty4
+check "three full pages then an empty page, day not reached: non-zero" "$(rc e4)" 1
+check "three full pages then an empty page: not complete" "$(mk github_complete)" False
+has   "note says the feed was truncated at 300 events" "events feed truncated" "$NOTE"
+has   "what was read is kept" "abc1234" "$NOTE"
+run_py e4c GH_CONFIG_DIR="$(brokered_dir e4c)" STUB_EVENTS=cap-empty4-covered
+check "three full pages then an empty page, reaching back past the day: exit 0" "$(rc e4c)" 0
+check "three full pages then an empty page, reaching back: complete" "$(mk github_complete)" True
+for k in mid end; do
+  run_py stray-$k GH_CONFIG_DIR="$(brokered_dir stray-$k)" STUB_EVENTS=cap-stray-$k
+  check "capped feed, one isolated old event ($k): non-zero" "$(rc stray-$k)" 1
+  check "capped feed, one isolated old event ($k): not complete" "$(mk github_complete)" False
+  has   "capped feed, one isolated old event ($k): truncation reported" "events feed truncated" "$NOTE"
+done
+run_py np GH_CONFIG_DIR="$(brokered_dir np)" STUB_EVENTS=nopush-fail2
+check "incomplete with no commits found: non-zero" "$(rc np)" 1
+has   "incomplete with no commits found: INCOMPLETE shown" "GitHub INCOMPLETE" "$NOTE"
+if gh_section | grep -q 'no commits'; then bad "incomplete GitHub section still says 'no commits'"; else ok "incomplete GitHub section does not say 'no commits'"; fi
+run_py np2 GH_CONFIG_DIR="$(brokered_dir np2)" STUB_COMMITS=forbidden
+if gh_section | grep -q 'no commits'; then bad "commits denied: GitHub section still says 'no commits'"; else ok "commits denied: GitHub section does not say 'no commits'"; fi
 
 echo "9. commits page 1 or page 2 fails, or permission is denied: INCOMPLETE, non-zero"
 run_py c1 GH_CONFIG_DIR="$(brokered_dir c1)" STUB_COMMITS=fail1
