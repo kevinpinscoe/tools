@@ -12,7 +12,9 @@ T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/home"
 printf '#!/bin/sh\necho "$STUB_UNAME"\n' > "$T/bin/uname"
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "$STUB_RAN"\nexit 42\n' > "$T/bin/python3"
-chmod +x "$T/bin/uname" "$T/bin/python3"
+# A stub parzival that runs whatever follows "--", so the test never reaches the real broker (KSA-358).
+printf '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n' > "$T/bin/parzival"
+chmod +x "$T/bin/uname" "$T/bin/python3" "$T/bin/parzival"
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "  ok   $1"; else FAIL=$((FAIL+1)); echo "  FAIL $1: got '$2', wanted '$3'"; fi; }
 

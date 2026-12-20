@@ -2577,7 +2577,10 @@ Date: YYYY-MM-DD
 - `<sha>` <commit message> (YYYY-MM-DD HH:MM)
 ```
 
-Sections show "*(no commits today)*" (or "*(no commits yesterday)*") when nothing was found.
+Sections show "*(no commits today)*" (or "*(no commits yesterday)*") when nothing was found and
+coverage is complete. When GitHub coverage is incomplete, the GitHub section shows the INCOMPLETE
+reasons and, if nothing was found, "*(none found in the part of GitHub's activity that could be
+read)*", never "no commits" (KSA-358 R2-2).
 
 ### Behavior
 
@@ -2593,14 +2596,48 @@ Sections show "*(no commits today)*" (or "*(no commits yesterday)*") when nothin
   "output_file": "/home/kinscoe/Journal/personal-journal/ACCOMPLISHMENTS/2026-07/git-work-for-2026-07-25.md",
   "output_bytes": 3416,
   "github_ok": true,
+  "github_complete": true,
+  "github_error": "",
+  "github_token_expires": "2027-12-19 09:00:00 -0500",
+  "github_login": "kevinpinscoe",
   "gitea_ok": true,
   "github_commits": 1,
   "gitea_commits": 30,
-  "written_at": "2026-07-26T22:39:52.705236+00:00"
+  "written_at": "2026-07-26T22:39:52.705236+00:00",
+  "invocation_id": "0f9c…"
 }
 ```
 
-`github_ok` / `gitea_ok` are **reachability probes** (`gh api /user` and Gitea `/user`), not commit counts — a quiet day and a broken credential both produce zero commits, so counts cannot tell them apart. `~/admin/check-what-did-i/` asserts against these flags.
+`github_ok` / `gitea_ok` are **reachability probes** (`gh api /user` and Gitea `/user`), not commit counts — a quiet day and a broken credential both produce zero commits, so counts cannot tell them apart. `~/admin/check-what-did-i/` asserts against these flags. `github_complete` is false when any GitHub read failed or coverage cannot be proven, and `github_error` lists every reason (KSA-358 F2): a failed, rate-limited, timed-out or unreadable response on **any** events or commits page (page 2 onward included); the events feed stopping at GitHub's 300-event cap without reaching the start of the day (R2-2: the cap is recognised by the number of events retrieved, so three full pages followed by an empty page count as capped, not only a 422 on page 4; and "reaching the start of the day" is judged from the feed's end, the newest of its last 10 events in feed order, so one isolated out-of-order older event cannot prove coverage); a day older than the feed's 90-day window; or a repository with more than 1,000 commits that day. What was read before the failure stays in the note. The feed's normal end — a short or empty page, or the HTTP 422 "pagination is limited" past the cap — is not a failure. `github_login` is the account `/user` returned (on Linux it must be `kevinpinscoe`), and `invocation_id` is systemd's `INVOCATION_ID` for the run (empty outside systemd), which the acceptance harness matches against the unit it started. `github_token_expires` is the workload PAT's expiry from GitHub's `github-authentication-token-expiration` header (a date, never the token); `~/admin/check-github-token-expiry` reads it (KSA-358).
+
+**GitHub credential (Linux, KSA-358).** GitHub is read with a dedicated, read-only, fine-grained
+workload PAT, OpenBao `app/what-did-i-github`, never with a human's or an AI agent's credential:
+
+- The `what-did-i` wrapper nests `parzival exec --as what-did-i what-did-i-github` inside the
+  Gitea exec. Only the inner call carries `PARZIVAL_OPENBAO_*`, naming the dedicated `what-did-i`
+  AppRole (`~/.config/parzival/what-did-i.role-id`, `what-did-i.cred`), so Gitea keeps the host's
+  default AppRole and the GitHub fetch uses only the dedicated one.
+- The profile renders a `gh` `hosts.yml` into a RAM-backed `GH_CONFIG_DIR`. The `.py` runs
+  `/usr/bin/gh` by full path (not `~/private-tools/gh`, whose routing is for humans and agents),
+  strips `GH_TOKEN`, `GITHUB_TOKEN`, the enterprise variants and `GH_HOST` from gh's environment
+  (Linux only), and accepts only a `GH_CONFIG_DIR` that is a Parzival exec runtime directory —
+  `$XDG_RUNTIME_DIR/parzival/run-<hex>` or `/dev/shm/parzival-<uid>/run-<hex>`, owned by the user,
+  mode `0700` — whose `hosts.yml` configures `github.com` and nothing else. `/user` must answer
+  `kevinpinscoe`. The wrapper also unsets `GH_BIN` and `GH_HOST` and forces `GITHUB_USER`.
+- **Fail closed.** No AppRole files, no brokered `GH_CONFIG_DIR`, a refused token, or an unreadable
+  events feed or repository: the note's GitHub section says **GitHub UNAVAILABLE** or **GitHub
+  INCOMPLETE** with the reason (never "no commits"), the marker records it, and the run exits 1.
+  If Parzival cannot fetch the token at all, the run fails before writing anything. There is no
+  fallback to `~/.config/gh`, `run-as-kevin.sh` or the agents' `github-pr-kevinpinscoe`.
+- macOS is unchanged: gh from `PATH` (the `~/private-tools/gh` wrapper there) with its
+  environment inherited untouched, `GH_TOKEN` included (KSA-358 F3); an incomplete GitHub section
+  is shown in the note but still exits 0.
+- Tests: `bash tests/what-did-i-github.test.sh` (hermetic; 118 checks, including every-page failures, 401/403 denial,
+  rate limits, timeouts, normal pagination end, truncation (422 or an empty page 4 after 300 events,
+  an isolated old event), "no commits" suppressed when incomplete, and the macOS environment).
+
+Provisioning, the PAT's exact settings and Kevin's steps:
+`~/Projects/private/parzival-k-fed-config/provisioning/what-did-i-github.md`.
 
 **GitHub** — uses `gh api /users/kevinpinscoe/events` to identify repos that
 received a `PushEvent` on the target date. For each such repo, calls
@@ -2609,9 +2646,9 @@ to retrieve the commit details. Only repos that actually had a push that day inc
 a second API call; the other ~900+ repos are never queried.
 
 > **Backfill horizon.** GitHub caps this feed at **300 events** — page 4 returns
-> HTTP 422 — so repo discovery only reaches as far back as those 300 events span.
+> HTTP 422 or an empty page — so repo discovery only reaches as far back as those 300 events span.
 > At current activity that is roughly two weeks. Backfilling a day older than the
-> horizon yields `*(no commits …)*` under GitHub even though the commits exist;
+> horizon is reported as GitHub INCOMPLETE (events feed truncated) and exits 1;
 > Gitea has no equivalent limit and backfills correctly at any depth. Before
 > re-running an old day, compare commit SHAs against the existing note — a
 > regeneration past the horizon will drop GitHub commits the note already holds.
@@ -2652,12 +2689,15 @@ All timestamps are converted from UTC to local time in the output.
 
 No configuration files are needed beyond the standard tool authentication:
 
-- `gh` must be authenticated (`gh auth status` should show `kevinpinscoe`).
-- The Gitea token must be retrievable from OpenBao:
-  `bao kv get -field=token -mount=app gitea`. This requires a valid vault token
-  at the host-appropriate path (`~/.vault-token` on work-macbook/mac-container,
-  `~/.environment/.vault-token` elsewhere — see the Gitea note above). There is
-  no on-disk *token* fallback beyond that vault token itself.
+- **Linux:** the `what-did-i` AppRole and the `what-did-i-github` profile must be provisioned
+  (see *GitHub credential* above). Native `gh auth` is not used and must not be restored for this
+  job. **macOS:** `gh` on `PATH` must be able to call `gh api /user`.
+- **Gitea, Linux:** delivered only by `parzival exec --as what-did-i what-did-i-gitea` (KSA-23).
+  On that brokered path (`WHATDIDI_BROKERED=1`, set by the wrapper) there is **no** fallback to an
+  ambient OpenBao session token (KSA-358 F5): if Parzival delivers nothing, Gitea is reported
+  unavailable (`gitea_ok=false`). The FLDW's ambient `~/.environment/.vault-token` was retired by
+  PARZIVAL-2 and is not a prerequisite. **work-macbook:** `work-ai-bao` (AI-85). The session-token
+  fallback remains only for a direct, unbrokered run on a host that still has its own token.
 
 **`BAO_BIN`** — the `bao` binary is located via `$BAO_BIN`, then
 `shutil.which("bao")`, then `~/.local/bin/bao`. The fallback matters: systemd's
