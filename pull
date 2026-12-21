@@ -399,12 +399,42 @@ fi
 fetch_failed_file="$workdir/fetch-failed"
 : >"$fetch_failed_file"
 
+# Every fetch is non-interactive (KTA-136). The fetches run as background jobs,
+# so a prompt has no one to answer it and would hang the sweep instead of being
+# reported. On work-macbook the github.com HTTPS credential helper deliberately
+# returns nothing, so a private repo cloned over HTTPS would otherwise fall
+# through to git's terminal username prompt; an SSH key whose passphrase is not
+# in the agent, or an unknown host key, would make ssh prompt the same way.
+#   GIT_TERMINAL_PROMPT=0  git never prompts on the terminal. Credential helpers
+#                          still run (mac-container's GitHub App helper included).
+#   BatchMode=yes          ssh never prompts for a passphrase, password or host key.
+#   </dev/null             nothing can read the terminal through stdin either.
+# A repo that would have prompted fails here and is listed under "fetch failed".
+#
+# The ssh command keeps whatever git would have used — $GIT_SSH_COMMAND, then the
+# repo's core.sshCommand, then $GIT_SSH, then plain ssh, git's own precedence —
+# with -o BatchMode=yes appended rather than replacing it.
+batch_ssh_command() {
+    local repo=$1 base
+    if [[ -n "${GIT_SSH_COMMAND:-}" ]]; then
+        base=$GIT_SSH_COMMAND
+    elif base=$(git -C "$repo" config --get core.sshCommand 2>/dev/null) && [[ -n "$base" ]]; then
+        :
+    elif [[ -n "${GIT_SSH:-}" ]]; then
+        printf -v base '%q' "$GIT_SSH"
+    else
+        base=ssh
+    fi
+    printf '%s -o BatchMode=yes' "$base"
+}
+
 fetch_one() {
     local idx=$1 repo=$2
     # maintenance.auto/gc.auto off: this is a bulk sweep over every repo on the
     # box and has no business kicking off background repacks in all of them.
-    if git -C "$repo" -c maintenance.auto=false -c gc.auto=0 \
-        fetch --all --prune --quiet >"$workdir/err.$idx" 2>&1; then
+    if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$(batch_ssh_command "$repo")" \
+        git -C "$repo" -c maintenance.auto=false -c gc.auto=0 \
+        fetch --all --prune --quiet </dev/null >"$workdir/err.$idx" 2>&1; then
         rm -f "$workdir/err.$idx"
     else
         # Short single-line append to an O_APPEND regular file: atomic enough

@@ -2198,10 +2198,12 @@ make clean     # remove local build artifact
 **Dependencies:**
 
 - `bash`, `git`, `find`. **Does not depend on `check-git-repos`** — see *History* below for why.
+- Never calls `gh`, so the `gh` wrapper on work-macbook does not affect it. GitHub is reached by `git fetch` alone, over each remote's own transport (SSH on work-macbook).
 
 **Files:**
 
 - `~/tools/pull`: executable script
+- `~/tools/tests/pull-no-prompt.test.sh`: offline test of the non-interactive fetch (KTA-136); `bash ~/tools/tests/pull-no-prompt.test.sh`, exit 0 and `9/9 checks passed` on success
 - `~/.config/check-git-repos-source/ignore.txt`: ignore list, **shared with `check-git-repos`**. Entries are matched as plain path prefixes (equivalent to that tool's `--ignore-prefix` mode) and pruned inside `find`, so an ignored tree is never walked. On the container host this also excludes `/mac-home/go/pkg/` — the Go module cache, which holds no `.git` directories but is large enough on the slow `/mac-home` bind mount to cost ~20s of dead walking if left in.
 
 **Usage:**
@@ -2219,7 +2221,7 @@ pull -q                    # only repos that needed something, plus the summary
 **How it works:**
 
 1. **Discovery.** Walks `$HOME` plus any colon-separated paths in `$CHECK_GIT_REPOS` (or just the `PATH...` arguments, if given) for `.git` directories, pruning ignore-file prefixes. Clones that an enclosing repo gitignores — vendored checkouts, example repos — are dropped, matching `check-git-repos`.
-2. **Fetch.** Runs `git fetch --all --prune --quiet` in every repo, `-j` at a time in parallel (~5s for 43 repos on the Pi). `maintenance.auto=false` and `gc.auto=0` are set per invocation so a sweep over every repo on the box never kicks off background repacks in all of them. **Every fetch's exit status is checked**, and a failure is reported with git's own error text.
+2. **Fetch.** Runs `git fetch --all --prune --quiet` in every repo, `-j` at a time in parallel (~5s for 43 repos on the Pi). `maintenance.auto=false` and `gc.auto=0` are set per invocation so a sweep over every repo on the box never kicks off background repacks in all of them. **Every fetch's exit status is checked**, and a failure is reported with git's own error text. **Every fetch is non-interactive** (KTA-136): it runs with `GIT_TERMINAL_PROMPT=0`, an ssh command carrying `-o BatchMode=yes`, and stdin from `/dev/null`, so a fetch that would have to ask for something fails and is reported, and never hangs the sweep (see *Non-interactive fetches* below).
 3. **Fast-forward.** For each repo, enumerates *all* local branches with `git for-each-ref` and, for each one with an upstream:
    - **Behind only** → fast-forwarded. If the branch is checked out (in this repo or a linked worktree), that is `git merge --ff-only` run *in that worktree*, so the index and working tree move with the ref. If it is checked out nowhere, the ref is moved directly with `git update-ref -m "pull: fast-forward to …" refs/heads/<br> <new> <old>` — the old value is passed so a concurrent update fails rather than clobbers, and `-m` leaves the move in the branch reflog.
    - **Diverged** (ahead *and* behind) → left completely alone and listed as needing attention. The commits are local after the fetch; merge vs rebase vs reset is a human's decision.
@@ -2231,6 +2233,29 @@ pull -q                    # only repos that needed something, plus the summary
 **Progress spinner:**
 
 On a real terminal (`[[ -t 2 ]]`), a braille spinner runs on stderr during discovery and fetch — the same `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` frames, 80ms cadence, and `\r`/`\r\033[K` redraw-and-clear style as `check-git-repos`. It shows `scanning for repositories…` during discovery, then `fetching N repo(s) (J parallel)… (done/N)` per completed fetch batch, and is cleared before the fast-forward loop starts printing its own per-repo lines. It never appears when stderr isn't a terminal (cron, CI, piped output) or during `--dry-run`/`--no-fetch`, since those paths are effectively instant. This exists because discovery alone can take the better part of a minute when `$HOME`/`$CHECK_GIT_REPOS` crosses a slow bind mount (e.g. the container's `/mac-home`) — without it, a slow run looks indistinguishable from a hang, since `say()` only prints a line for a repo that changed, diverged, or needs attention.
+
+**Non-interactive fetches (KTA-136):**
+
+The fetches run as background jobs, so a prompt has no one to answer it: the job would block, and the run would hang instead of reporting the repo. That can happen several ways:
+
+- An HTTPS remote that needs a credential no helper supplies. On work-macbook the github.com credential helper (`~/.config/git/github-credential-helper`) deliberately returns nothing, so a **private** repo cloned over HTTPS there would fall through to git's terminal username prompt. Public repos fetch over HTTPS without a credential and are unaffected.
+- An SSH key whose passphrase is not loaded in the agent.
+- An unknown or changed SSH host key.
+
+What `pull` sets on each fetch:
+
+| Setting | Effect |
+|---|---|
+| `GIT_TERMINAL_PROMPT=0` | git never prompts on the terminal. Credential helpers still run, so mac-container's GitHub App helper keeps working. |
+| `-o BatchMode=yes` on the ssh command | ssh never prompts for a passphrase, password, or host-key confirmation. |
+| stdin `</dev/null` | nothing can read the terminal through stdin. |
+
+The ssh command keeps whatever git would otherwise use, following git's own order: `$GIT_SSH_COMMAND`, then the repo's `core.sshCommand`, then `$GIT_SSH`, then plain `ssh`. `-o BatchMode=yes` is appended to it, not swapped in. Consequences:
+
+- ssh keeps the **first** value it sees for an option, so a configured command that already says `-o BatchMode=no` keeps prompting. That is the configured command's choice, not something `pull` overrides.
+- A `core.sshCommand` that is a wrapper script rather than ssh receives the extra `-o BatchMode=yes` arguments, and must pass them on to ssh.
+
+A repo that would have prompted shows up as `FETCH FAILED` with git's or ssh's error text (for example `terminal prompts disabled`, or `Permission denied (publickey)`), and the run exits non-zero. Fix it by hand: switch the remote to SSH, load the key into the agent with `ssh-add`, or accept the host key with an interactive `ssh -T git@<host>`.
 
 **Notes:**
 
