@@ -135,7 +135,10 @@ snap_gh() { if [ -d "$HOME/.config/gh" ]; then find "$HOME/.config/gh" -type f -
 snap_gh > "$EVID/config-gh-before.txt"
 snap_runs > "$EVID/runtime-dirs-before.txt"
 audit_before=$(wc -l < "$AUDIT")
-t0=$(date -u +%Y-%m-%dT%H:%M:%SZ); t0s=$(date +%s)
+# t0 has no trailing "Z": OpenBao's times carry fractional seconds ("...:10.693Z"), and "." sorts
+# before "Z", so a "Z"-terminated t0 would drop a read made in the run's first second. Without it,
+# t0 is a prefix of every time in that second and sorts before them (KTA-131).
+t0=$(date -u +%Y-%m-%dT%H:%M:%S); t0s=$(date +%s)
 for d in "$FIX_DAY" "$YESTERDAY"; do n=$(note_for "$d"); [ -f "$n" ] && cp -p "$n" "$EVID/note-$d.before.md"; done
 [ -f "$MARKER" ] && cp -p "$MARKER" "$EVID/marker.before.json"
 
