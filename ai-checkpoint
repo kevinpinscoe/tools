@@ -64,7 +64,8 @@ REPO_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 DESCRIPTION = """\
 Change exactly one lane section of a CHECKPOINT.md as a locked, validated,
 atomic transaction, and keep verified recovery copies of every version outside
-the repository, in ~/.local/state/ai-checkpoints/<repository-id>/.
+the repository, in ~/.local/state/ai-checkpoints/<repository-id>/
+(/work/.local/state/ai-checkpoints/<repository-id>/ in mac-container).
 
 The checkpoint is the one at the primary working tree's root of the git
 repository containing --repo (default: the current directory), found the same
@@ -310,8 +311,10 @@ def state_root() -> str:
         return os.path.abspath(os.path.expanduser(override))
     mac_home = os.environ.get("AI_CHECKPOINT_MAC_HOME", "/mac-home")
     if os.path.isdir(mac_home):
-        # mac-container: the Mac's home, so the Mac and the container share one history.
-        return os.path.join(mac_home, ".local", "state", "ai-checkpoints")
+        # mac-container: /mac-home is a read-only mirror and ~/.local is lost at a rebuild. /work is
+        # kept. If it is missing, the recovery copy fails and the checkpoint is left unchanged.
+        work = os.environ.get("AI_CHECKPOINT_WORK_DIR", "/work")
+        return os.path.join(work, ".local", "state", "ai-checkpoints")
     return os.path.join(os.path.expanduser("~"), ".local", "state", "ai-checkpoints")
 
 
