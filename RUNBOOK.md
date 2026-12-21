@@ -639,8 +639,8 @@ owner is gone, all from the same machine:
 - the owner's PID no longer exists, or now belongs to a different process, in the same PID
   namespace.
 
-A lock taken on another machine or container (the Mac and `mac-container` see each other's
-locks over `/mac-home`), in another PID namespace (a sandbox), or written by an older inline
+A lock taken on another machine or container (for example, by the Mac on a checkout in
+`mac-container`'s `/work`), in another PID namespace (a sandbox), or written by an older inline
 writer cannot be proven dead from here. The helper waits up to 30 seconds and then stops with
 exit `5`, printing the owner and a **fingerprint**. It never takes the lock over. Whether to
 remove the lock is then Kevin's call:
@@ -656,7 +656,7 @@ ai-checkpoint break-lock --expect <fingerprint> # only after checking that write
 ### Storage layout
 
 ```text
-~/.local/state/ai-checkpoints/                 0700
+~/.local/state/ai-checkpoints/                 0700  /work/.local/state/ai-checkpoints/ in mac-container
 └── <repository-id>/                           0700  one per checkout
     ├── location.json                          0600  the hosts and paths it was seen from
     └── versions/                              0700
@@ -681,21 +681,22 @@ ai-checkpoint break-lock --expect <fingerprint> # only after checking that write
   and never restored into another checkout automatically. Removing a lane, a worktree or a
   branch does not touch it.
 
-**The Mac and `mac-container`.** They can open the same checkout through different paths
-(`~/Projects/x` on the Mac, `/mac-home/Projects/x` in the container). Because the repository id
-lives in the checkout's own `.git`, both resolve the same id and the same lock. Inside
-`mac-container` (detected by `/mac-home`), the history root is
-`/mac-home/.local/state/ai-checkpoints`, the Mac's own `~/.local/state/ai-checkpoints`, so both
-share one history. The container's own `~/.local` is not used; it is wiped on every rebuild.
+**`mac-container` (KTA-133).** Inside it (detected by `/mac-home`), the history root is
+`/work/.local/state/ai-checkpoints`. The Mac and the container do not share a history: since
+WMI-45, `/mac-home` is a read-only mirror, and the container has its own checkouts in `/work`.
+`/work` survives a rebuild; the container's own `~/.local` does not, so it is not used. If
+`/work` is missing or not writable, the command stops with exit `7` and changes nothing. Before
+KTA-133 the root was `/mac-home/.local/state/ai-checkpoints`, and from WMI-45 on every change
+failed that way unless `AI_CHECKPOINT_STATE_DIR` was set.
 
-`AI_CHECKPOINT_STATE_DIR` overrides the history root. The test suite uses it. `XDG_STATE_HOME`
-is deliberately not consulted, so that both sides of `/mac-home` always agree.
+`AI_CHECKPOINT_STATE_DIR` overrides the history root on any host. The test suite uses it, and it
+is no longer needed in `mac-container`. `XDG_STATE_HOME` is deliberately not consulted.
 
-### Backup parameters (approved by Kevin under AI-99, 2026-10-19)
+### Backup parameters (approved by Kevin under AI-99, 2026-10-19; `mac-container` destination under KTA-133, 2026-12-21)
 
 | Parameter | Value |
 | --- | --- |
-| Destination | `~/.local/state/ai-checkpoints/<repository-id>/` on the host the checkout lives on (`/mac-home/.local/state/ai-checkpoints/` inside `mac-container`) |
+| Destination | `~/.local/state/ai-checkpoints/<repository-id>/` on the host the checkout lives on (`/work/.local/state/ai-checkpoints/<repository-id>/` inside `mac-container`) |
 | Type | A verified file copy of `CHECKPOINT.md`, plus JSON metadata |
 | Scope | The one `CHECKPOINT.md` of the checkout being changed. Nothing else |
 | Frequency | Every mutation: a `before` copy before any change to an existing file, and an `after` copy or a `deleted` record after it. No schedule |
@@ -809,16 +810,16 @@ temporary directory, and never touches a real `CHECKPOINT.md` or `~/.local/state
 failed generation and malformed results, recovery-storage failure, other lanes kept byte for
 byte (CRLF included), concurrent writers, unique version ids under rapid and same-microsecond
 writes, removal of the last lane, restore safety, permissions, retention, separate clones,
-two paths to one checkout (the Mac and `mac-container` arrangement), locks that must not be
+two paths to one checkout, the `mac-container` history location, locks that must not be
 broken by age, `SIGTERM` before publication, and interrupted first creation, and `status --json` lane evidence (applicability, lane-specific and consistent evidence, time boundaries, no write and no checkpoint text).
 
 Fault injection uses `AI_CHECKPOINT_TEST_HOOK`, which is for the test suite only.
 
 **Verified** (2026-10-19): 36 tests pass on the FLDW (Fedora 43, x86_64, Python 3.14 and 3.9)
-and on `core` (Debian Trixie, aarch64, Python 3.13). **Not verified:** macOS and `mac-container`.
-Neither was reachable from the FLDW, so `ioreg`, `sysctl`, the BSD `ps` start-time read, and
-`mkdir`, `link` and `rename` over Docker Desktop's `/mac-home` bind mount have not been run.
-Run the suite there before relying on it.
+and on `core` (Debian Trixie, aarch64, Python 3.13). 2026-12-21 (KTA-133): all 89 tests pass in
+`mac-container` (Fedora 44, aarch64, Python 3.14), and `add`, `update` and `remove` on a scratch
+repository kept their history in `/work`. **Not verified:** macOS, so `ioreg`, `sysctl` and the BSD
+`ps` start-time read have not been run. Run the suite there before relying on it.
 
 ### Rollout
 

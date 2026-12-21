@@ -488,41 +488,71 @@ class Identity(Base):
         self.assertEqual(len([n for n in os.listdir(self.state) if len(n) == 32]), 2)
 
     def test_two_paths_to_one_checkout_share_identity_lock_and_history(self):
-        # The Mac sees ~/Projects/x; mac-container sees /mac-home/Projects/x (via a symlink).
-        mac_home = os.path.join(self.tmp, "mac-user-home")
-        os.makedirs(os.path.join(mac_home, "Projects"))
-        real = os.path.join(mac_home, "Projects", "shared")
-        shutil.move(self.repo, real)
-        alias_root = os.path.join(self.tmp, "container-home")
-        os.makedirs(alias_root)
-        alias = os.path.join(alias_root, "Projects")
-        os.symlink(os.path.join(mac_home, "Projects"), alias)
-        mac_env = dict(self.env, HOME=mac_home)
-        mac_env.pop("AI_CHECKPOINT_STATE_DIR")
-        mac_env["AI_CHECKPOINT_MAC_HOME"] = os.path.join(self.tmp, "absent")
-        box_env = dict(self.env, HOME=alias_root)
-        box_env.pop("AI_CHECKPOINT_STATE_DIR")
-        box_env["AI_CHECKPOINT_MAC_HOME"] = mac_home       # the container's /mac-home
-        rc, _, err = self.run_tool("add", "--lane", "mac-lane", "--section",
-                                   self.write_section(section("mac-lane")), cwd=real, env=mac_env)
-        self.assertEqual(rc, 0, err)
-        rc, _, err = self.run_tool("add", "--lane", "box-lane", "--section",
-                                   self.write_section(section("box-lane")),
-                                   cwd=os.path.join(alias, "shared"), env=box_env)
-        self.assertEqual(rc, 0, err)
-        _, mac_where, _ = self.run_tool("where", cwd=real, env=mac_env)
-        _, box_where, _ = self.run_tool("where", cwd=os.path.join(alias, "shared"), env=box_env)
+        # As in mac-container, where ~/tools is a link to /work/tools.
+        alias = os.path.join(self.tmp, "alias")
+        os.symlink(self.repo, alias)
+        env = dict(self.env)
+        env.pop("AI_CHECKPOINT_STATE_DIR")
+        for lane, path in (("real-lane", self.repo), ("alias-lane", alias)):
+            rc, _, err = self.run_tool("add", "--lane", lane, "--section",
+                                       self.write_section(section(lane)), cwd=path, env=env)
+            self.assertEqual(rc, 0, err)
+        _, real_where, _ = self.run_tool("where", cwd=self.repo, env=env)
+        _, alias_where, _ = self.run_tool("where", cwd=alias, env=env)
         field = lambda text, key: [l.split(None, 1)[1] for l in text.splitlines()
                                    if l.startswith(key)][0]
-        self.assertEqual(field(mac_where, "repository:"), field(box_where, "repository:"))
-        self.assertTrue(os.path.samefile(os.path.dirname(field(mac_where, "lock:")),
-                                         os.path.dirname(field(box_where, "lock:"))))
-        self.assertEqual(os.path.realpath(field(mac_where, "history:")),
-                         os.path.realpath(field(box_where, "history:")))
-        history = os.path.join(mac_home, ".local", "state", "ai-checkpoints")
+        for key in ("repository:", "history:"):
+            self.assertEqual(field(real_where, key), field(alias_where, key))
+        self.assertTrue(os.path.samefile(os.path.dirname(field(real_where, "lock:")),
+                                         os.path.dirname(field(alias_where, "lock:"))))
+        history = os.path.join(self.home, ".local", "state", "ai-checkpoints")
         self.assertEqual(len(os.listdir(history)), 1)
-        with open(os.path.join(real, "CHECKPOINT.md")) as handle:
-            self.assertEqual(AC.parse(handle.read(), "x").ids(), ["mac-lane", "box-lane"])
+        self.assertEqual(AC.parse(self.read().decode(), "x").ids(), ["real-lane", "alias-lane"])
+
+    def container_env(self):
+        """mac-container: a read-only /mac-home, a writable /work, and no override (KTA-133)."""
+        mac_home, work = os.path.join(self.tmp, "mac-home"), os.path.join(self.tmp, "work")
+        os.mkdir(mac_home)
+        os.chmod(mac_home, 0o555)
+        os.mkdir(work)
+        env = dict(self.env, AI_CHECKPOINT_MAC_HOME=mac_home, AI_CHECKPOINT_WORK_DIR=work)
+        env.pop("AI_CHECKPOINT_STATE_DIR")
+        return env, mac_home, work
+
+    def test_mac_container_keeps_its_history_in_work(self):
+        env, mac_home, work = self.container_env()
+        self.add("lane-a", env=env)
+        rc, _, err = self.update("lane-a", "second", env=env)
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.run_tool("history", env=env)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.run_tool("remove", "--lane", "lane-a", env=env)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(self.ckpt))
+        root = os.path.join(work, ".local", "state", "ai-checkpoints")
+        versions = os.path.join(root, self.repo_id(self.repo), "versions")
+        # add: after. update: before and after. remove: before and deleted (a record, no copy).
+        self.assertEqual(len([n for n in os.listdir(versions) if n.endswith(".json")]), 5)
+        self.assertEqual(os.listdir(mac_home), [])
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local")))
+
+    def test_mac_container_without_work_changes_nothing(self):
+        env, mac_home, work = self.container_env()
+        os.rmdir(work)
+        with open(work, "w"):
+            pass
+        rc, _, err = self.run_tool("add", "--lane", "lane-a", "--section",
+                                   self.write_section(section("lane-a")), env=env)
+        self.assertEqual(rc, 7, err)
+        self.assertFalse(os.path.exists(self.ckpt))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local")))
+
+    def test_state_dir_override_wins_in_mac_container(self):
+        env, _, work = self.container_env()
+        env["AI_CHECKPOINT_STATE_DIR"] = self.state
+        self.add("lane-a", env=env)
+        self.assertEqual(os.listdir(self.state), [self.repo_id(self.repo)])
+        self.assertEqual(os.listdir(work), [])
 
     def test_outside_git_needs_an_explicit_directory(self):
         plain = os.path.join(self.tmp, "plain")
