@@ -103,9 +103,22 @@ _GH_AMBIENT_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_E
 _RUN_DIR_RE = re.compile(r"run-[0-9a-f]{8,}")
 GH_TIMEOUT = int(os.environ.get("WHATDIDI_GH_TIMEOUT", "60"))
 EVENTS_MAX_PAGES = 10      # GitHub serves at most 300 events (3 pages of 100); 10 is a guard
-EVENTS_CAP = 300           # GitHub's documented events-feed limit (KSA-358 R2-2)
-EVENTS_COVERAGE_TAIL = 10  # coverage is judged on the feed's last 10 events, not one stray event
-COMMITS_MAX_PAGES = 10     # up to 1,000 commits per repository per day before "truncated"
+COMMITS_MAX_PAGES = 10     # up to 1,000 commits per branch tip per day before "truncated"
+# KTA-131: repositories are discovered from the authenticated repository listing and read through
+# their own activity log; the Events API is only a supplement. These bound the work one run does.
+REPOS_MAX_PAGES = 30       # 3,000 repositories before the listing is reported truncated
+ACTIVITY_MAX_PAGES = 10    # 1,000 activity entries per repository before "truncated"
+MAX_TIPS_PER_REPO = 40     # branch tips scanned per repository before "truncated"
+GH_MAX_REQUESTS = int(os.environ.get("WHATDIDI_GH_MAX_REQUESTS", "600"))
+GH_DEADLINE = int(os.environ.get("WHATDIDI_GH_DEADLINE", "900"))   # seconds for all GitHub calls
+# Activity types whose ref update can carry new commits. branch_deletion and force_push also
+# leave a tip behind (their "before"), which is scanned so the day's commits on a deleted or
+# rewritten branch are not lost.
+ACTIVITY_COMMIT_TYPES = {"push", "force_push", "pr_merge", "merge_queue_merge", "branch_creation"}
+ACTIVITY_OLD_TIP_TYPES = {"force_push", "branch_deletion"}
+# GitHub's time_period values for /repos/{owner}/{repo}/activity, with conservative lengths.
+ACTIVITY_PERIODS = (("day", 1), ("week", 7), ("month", 28), ("quarter", 89), ("year", 364))
+ZERO_SHA = "0" * 40
 
 
 class GitHubUnavailable(Exception):
@@ -201,13 +214,53 @@ class GhResult:
         return not self.error
 
 
+class _GhBudget:
+    """Bounds one run's GitHub work: a request count, a deadline, and a stop after a rate limit."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.requests, self.started, self.stopped = 0, time.monotonic(), ""
+
+    def refuse(self):
+        """The reason the next request must not be made, or ""."""
+        if self.stopped:
+            return f"not attempted: {self.stopped}"
+        if self.requests >= GH_MAX_REQUESTS:
+            self.stopped = f"the run's GitHub request budget ({GH_MAX_REQUESTS}) was used up"
+            return f"not attempted: {self.stopped}"
+        if time.monotonic() - self.started > GH_DEADLINE:
+            self.stopped = f"the run's GitHub time limit ({GH_DEADLINE}s) was reached"
+            return f"not attempted: {self.stopped}"
+        return ""
+
+
+GH_BUDGET = _GhBudget()
+
+
+def _rate_limited(status, headers, data):
+    """Primary (remaining 0) or secondary (retry-after, or GitHub's message) rate limit."""
+    msg = data.get("message", "") if isinstance(data, dict) else ""
+    return (status == 429
+            or (status == 403 and (headers.get("x-ratelimit-remaining") == "0"
+                                   or "retry-after" in headers
+                                   or "rate limit" in msg.lower())))
+
+
 def run_gh(path):
     """Run `gh api -i <path>` and classify the answer (KSA-358 F2).
 
     Never raises. A non-2xx status, a rate limit, a timeout, an unreadable body or a
     gh that cannot run each come back with .error set, so a caller can tell a normal
-    end of pagination from a failure on any page.
+    end of pagination from a failure on any page. Requests are counted against
+    GH_BUDGET (KTA-131): once the budget, the deadline or a rate limit stops the run,
+    every later call returns .error without running gh.
     """
+    refused = GH_BUDGET.refuse()
+    if refused:
+        return GhResult(error=refused)
+    GH_BUDGET.requests += 1
     try:
         result = subprocess.run([GH_BIN, "api", "-i", path], capture_output=True, text=True,
                                 env=gh_env(), timeout=GH_TIMEOUT)
@@ -229,7 +282,8 @@ def run_gh(path):
         data = json.loads(body) if body.strip() else None
     except json.JSONDecodeError:
         data = None
-    if status == 429 or (status == 403 and headers.get("x-ratelimit-remaining") == "0"):
+    if _rate_limited(status, headers, data):
+        GH_BUDGET.stopped = f"GitHub rate limited the run (HTTP {status})"
         return GhResult(status, headers, data, f"rate limited (HTTP {status})")
     if not 200 <= status < 300:
         return GhResult(status, headers, data, f"HTTP {status}")
@@ -280,88 +334,250 @@ def gitea_get(path, token, params=None):
         return None
 
 
-def get_github_commits(since, until):
-    """Find the day's commits on GitHub via the Events API + per-repo commits API.
+def _next_link(res):
+    """The API path of the Link header's rel="next" page, or None.
 
-    Returns (commits_by_repo, problems). problems lists every reason the result may be
-    incomplete; what was read is kept either way (KSA-358 F2). Raises GitHubUnavailable
-    only when the first events page cannot be read, since then nothing is known.
+    The header is matched as <url>; rel="..." pairs, never split on commas: the URLs
+    themselves contain commas (affiliation=owner,collaborator,...).
     """
-    today_prefix = since[:10]
-    repos_today = set()
-    problems = []
+    for url, rel in re.findall(r'<([^>]*)>\s*;\s*rel="([^"]*)"', res.headers.get("link", "")):
+        if rel == "next":
+            m = re.fullmatch(r"https://api\.github\.com(/.*)", url)
+            return m[1] if m else None
+    return None
 
-    # Page until the feed ends. It ends normally with a short or empty page, or with
-    # GitHub's HTTP 422 "pagination is limited" past its 300-event cap; anything else
-    # (another status, a rate limit, a timeout, an unreadable body) on ANY page is a
-    # failure. Do NOT early-exit on "this page's oldest event predates the target": the
-    # feed is not strictly ordered (a stray 2026-05-05 event on page 1 once hid page 2+).
-    # Events are kept in feed order: coverage is judged from where the feed ENDS, never
-    # from the oldest timestamp seen anywhere in it (R2-2).
-    feed_times, capped, ended = [], False, False
+
+def gh_pages(path, max_pages):
+    """Read a Link-paginated list endpoint.
+
+    Returns (items, error, pages_read). error is "" when the list ended normally, a
+    failure reason (naming the page) when a page could not be read, or "truncated" when
+    max_pages were read and GitHub still offered a next page. Items read before a failure
+    are kept.
+    """
+    items, page = [], 0
+    while path:
+        if page == max_pages:
+            return items, "truncated", page
+        res = run_gh(path)
+        page += 1
+        if not res.ok or not isinstance(res.data, list):
+            return items, f"page {page} failed ({res.error or 'unexpected response shape'})", page - 1
+        items.extend(res.data)
+        path = _next_link(res)
+    return items, "", page
+
+
+def _activity_period(since):
+    """The shortest /activity time_period reaching back past `since`, or None beyond a year."""
+    start = datetime.fromisoformat(since.replace("Z", "+00:00"))
+    age = datetime.now(timezone.utc) - start + timedelta(hours=1)   # an hour of margin
+    for name, days in ACTIVITY_PERIODS:
+        if age <= timedelta(days=days):
+            return name
+    return None
+
+
+class GitHubScan:
+    """What one run learned about GitHub, for the note, stderr and the run marker."""
+
+    def __init__(self):
+        self.commits_by_repo = {}   # full_name -> [commit dicts], newest first
+        self.problems = []          # coverage gaps: github_complete is False when any exist
+        self.warnings = []          # supplementary-source trouble that leaves coverage intact
+        self.repos_listed = 0
+        self.candidates = []        # (full_name, source)
+        self.requests = 0
+
+
+def list_repositories(scan):
+    """Every repository the credential can read, from GET /user/repos (all affiliations).
+
+    Returns {repo id: repository dict}. Raises GitHubUnavailable when the first page
+    cannot be read, since then nothing is known; a later page's failure, or more than
+    REPOS_MAX_PAGES pages, is a coverage problem and what was read is kept.
+    """
+    items, err, pages = gh_pages("/user/repos?per_page=100&visibility=all"
+                                 "&affiliation=owner,collaborator,organization_member"
+                                 "&sort=pushed&direction=desc", REPOS_MAX_PAGES)
+    if err and pages == 0:
+        raise GitHubUnavailable(f"could not list the repositories the credential can read ({err})")
+    if err == "truncated":
+        scan.problems.append(f"repository listing truncated after {pages} pages "
+                             f"({len(items)} repositories); later repositories were not checked")
+    elif err:
+        scan.problems.append(f"repository listing {err}; repositories on later pages were not checked")
+    repos = {}
+    for r in items:
+        if isinstance(r, dict) and r.get("full_name"):
+            repos[r.get("id") or r["full_name"].lower()] = r
+    scan.repos_listed = len(repos)
+    return repos
+
+
+def events_push_repos(since, scan):
+    """Supplementary discovery: repositories named by PushEvents at or after `since`.
+
+    The Events API is not authoritative (on 2026-12-20 it published no PushEvent for about
+    45 hours, KTA-131), so any failure here is a warning, never a coverage problem.
+    Returns {repo id or lower-case name: name}.
+    """
+    found = {}
     for page in range(1, EVENTS_MAX_PAGES + 1):
         res = run_gh(f"/users/{GITHUB_USER}/events?per_page=100&page={page}")
         if page > 1 and _events_pagination_limit(res):
-            capped = ended = True
             break
         if not res.ok or not isinstance(res.data, list):
-            reason = res.error or "unexpected response shape"
-            if page == 1:
-                raise GitHubUnavailable(f"could not read the GitHub events feed ({reason})")
-            problems.append(f"events feed page {page} failed ({reason}); later activity may be missing")
-            ended = True
+            scan.warnings.append(f"events feed page {page} could not be read "
+                                 f"({res.error or 'unexpected response shape'}); it is only a supplement "
+                                 "to the repository listing")
             break
         for ev in res.data:
-            created = ev.get("created_at", "")
-            feed_times.append(created)
-            if ev.get("type") == "PushEvent" and created.startswith(today_prefix):
-                repos_today.add(ev["repo"]["name"])
+            if ev.get("type") == "PushEvent" and ev.get("created_at", "") >= since:
+                repo = ev.get("repo") or {}
+                if repo.get("name"):
+                    found[repo.get("id") or repo["name"].lower()] = repo["name"]
         if len(res.data) < 100:
-            ended = True
             break
-    # The cap is recognised by the number of events retrieved, not only by the 422: GitHub
-    # may instead answer page 4 with an empty page, which looks like a normal end (R2-2).
-    if not ended or len(feed_times) >= EVENTS_CAP:
-        capped = True
-    # Coverage: the feed reaches back only 300 events and 90 days. A capped feed covers the
-    # day only if its END is at or before the start of the day. The end is the NEWEST of the
-    # last EVENTS_COVERAGE_TAIL events in feed order, so one isolated, out-of-order older
-    # event (anywhere, including the very last) cannot prove coverage. A day older than 90
-    # days is never covered.
-    if capped:
-        tail = [t for t in feed_times[-EVENTS_COVERAGE_TAIL:] if t]
-        reached = max(tail) if tail else None
-        if reached is None or reached > since:
-            problems.append(f"events feed truncated at GitHub's {EVENTS_CAP}-event limit after "
-                            f"{len(feed_times)} events; it reaches back only to {reached or 'nothing'}, "
-                            f"after {since}")
-    if since[:10] < (date.today() - timedelta(days=90)).isoformat():
-        problems.append("the GitHub events feed covers only the last 90 days")
+    return found
 
-    commits_by_repo = {}
-    for repo in sorted(repos_today):
-        found = []
-        for page in range(1, COMMITS_MAX_PAGES + 1):
-            res = run_gh(f"/repos/{repo}/commits?since={since}&until={until}"
-                         f"&author={GITHUB_USER}&per_page=100&page={page}")
-            if not res.ok or not isinstance(res.data, list):
-                problems.append(f"{repo}: commits page {page} failed ({res.error or 'unexpected response shape'})")
-                break
-            for c in res.data:
-                commit = c.get("commit", {})
-                found.append({
-                    "sha": c.get("sha", "")[:7],
-                    "message": (commit.get("message") or "").split("\n")[0],
-                    "date": (commit.get("committer") or {}).get("date", ""),
-                    "author": (commit.get("author") or {}).get("email", ""),
-                })
-            if len(res.data) < 100:
-                break
-        else:
-            problems.append(f"{repo}: more than {COMMITS_MAX_PAGES * 100} commits; list truncated")
-        if found:
-            commits_by_repo[repo] = found
-    return commits_by_repo, problems
+
+def activity_tips(repo, default_branch, since, scan):
+    """Branch tips to scan in `repo`: (sha or branch name, label) pairs, newest first.
+
+    Read from the repository's own activity log, every entry at or after `since`: the
+    newest pushed SHA of each ref updated, plus the tip a force push or branch deletion
+    left behind. The default branch is always scanned by name. Returns (tips, ok), where
+    ok is False when the activity could not be read completely.
+    """
+    tips = [(default_branch, default_branch)] if default_branch else []
+    period = _activity_period(since)
+    if period is None:
+        scan.problems.append(f"{repo}: repository activity covers only the past year; only the "
+                             f"default branch was checked")
+        return tips, False
+    items, err, _ = gh_pages(f"/repos/{repo}/activity?time_period={period}&per_page=100",
+                             ACTIVITY_MAX_PAGES)
+    ok = True
+    if err:
+        what = (f"more than {ACTIVITY_MAX_PAGES * 100} activity entries" if err == "truncated"
+                else f"activity {err}")
+        scan.problems.append(f"{repo}: {what}; only the default branch and the activity read "
+                             "were checked")
+        ok = False
+    newest = {}      # ref -> (timestamp, sha)
+    extra = []       # (timestamp, sha, label) left behind by force pushes and deletions
+    for a in items:
+        if not isinstance(a, dict) or a.get("timestamp", "") < since:
+            continue
+        ref, kind, t = a.get("ref", ""), a.get("activity_type", ""), a.get("timestamp", "")
+        short = ref.removeprefix("refs/heads/")
+        after, before = a.get("after") or ZERO_SHA, a.get("before") or ZERO_SHA
+        if kind in ACTIVITY_COMMIT_TYPES and after != ZERO_SHA and t > newest.get(ref, ("", ""))[0]:
+            newest[ref] = (t, after)
+        if kind in ACTIVITY_OLD_TIP_TYPES and before != ZERO_SHA:
+            extra.append((t, before, f"{short} before {kind.replace('_', ' ')}"))
+    seen = {default_branch}
+    for ref, (t, sha) in sorted(newest.items(), key=lambda kv: kv[1][0], reverse=True):
+        if ref == f"refs/heads/{default_branch}":
+            continue                     # the default branch is scanned by name already
+        if sha not in seen:
+            seen.add(sha)
+            tips.append((sha, ref.removeprefix("refs/heads/")))
+    for t, sha, label in sorted(extra, reverse=True):
+        if sha not in seen:
+            seen.add(sha)
+            tips.append((sha, label))
+    if len(tips) > MAX_TIPS_PER_REPO:
+        scan.problems.append(f"{repo}: {len(tips)} branch tips changed; only the newest "
+                             f"{MAX_TIPS_PER_REPO} were checked")
+        tips = tips[:MAX_TIPS_PER_REPO]
+    return tips, ok
+
+
+def tip_commits(repo, tip, label, since, until, scan, is_default):
+    """GITHUB_USER's commits reachable from `tip`, committed within [since, until)."""
+    found = []
+    for page in range(1, COMMITS_MAX_PAGES + 1):
+        res = run_gh(f"/repos/{repo}/commits?sha={urllib.parse.quote(tip, safe='')}"
+                     f"&since={since}&until={until}&author={GITHUB_USER}&per_page=100&page={page}")
+        if not res.ok or not isinstance(res.data, list):
+            reason = res.error or "unexpected response shape"
+            if res.status == 409:
+                break                    # "Git Repository is empty": no commits to report
+            if not is_default and res.status in (404, 422):
+                # A tip GitHub no longer holds (a rewritten or deleted branch whose commits
+                # were collected): nothing left to report there.
+                scan.warnings.append(f"{repo}: {label} ({tip[:7]}) is no longer on GitHub ({reason})")
+            else:
+                scan.problems.append(f"{repo}: commits page {page} failed ({reason}) on {label}")
+            break
+        found.extend(res.data)
+        if len(res.data) < 100:
+            break
+    else:
+        scan.problems.append(f"{repo}: more than {COMMITS_MAX_PAGES * 100} commits on {label}; list truncated")
+    return found
+
+
+def get_github_commits(since, until):
+    """Find the day's commits on GitHub (KTA-131).
+
+    Discovery: every repository the credential can read (GET /user/repos, all pages),
+    narrowed to those whose pushed_at is at or after the day's start. pushed_at is the
+    time of the newest ref update and never moves backwards, so a repository with a
+    commit pushed on or after the day cannot fall outside it. PushEvents from the Events
+    API are added as a supplement only.
+
+    Retrieval: per candidate, the repository's activity log names every ref updated
+    since the day's start (pushes, force pushes, PR and merge-queue merges, new and
+    deleted branches); each changed tip and the default branch are read with the commits
+    API (author GITHUB_USER, committer date within the UTC day). Commits are de-duplicated
+    by full SHA, so one on several branches is reported once.
+
+    Returns a GitHubScan. Raises GitHubUnavailable only when the repository listing's
+    first page cannot be read.
+    """
+    scan = GitHubScan()
+    listed = list_repositories(scan)
+    by_name = {r["full_name"].lower(): key for key, r in listed.items()}
+    candidates = {key: (r, "listing") for key, r in listed.items()
+                  if (r.get("pushed_at") or "") >= since}
+    for key, name in events_push_repos(since, scan).items():
+        if key in candidates or name.lower() in by_name and by_name[name.lower()] in candidates:
+            continue
+        if key in listed or name.lower() in by_name:
+            # Listed but not pushed since the day began: pushed_at says no new commits arrived.
+            continue
+        res = run_gh(f"/repos/{name}")
+        if not res.ok or not isinstance(res.data, dict):
+            scan.warnings.append(f"{name}: named by the events feed but not readable ({res.error or 'unexpected response shape'})")
+            continue
+        candidates[res.data.get("id") or name.lower()] = (res.data, "events feed")
+
+    for _, (r, source) in sorted(candidates.items(), key=lambda kv: kv[1][0]["full_name"].lower()):
+        repo, default = r["full_name"], r.get("default_branch") or ""
+        scan.candidates.append((repo, source))
+        tips, _ = activity_tips(repo, default, since, scan)
+        commits = {}
+        for tip, label in tips:
+            for c in tip_commits(repo, tip, label, since, until, scan, is_default=(tip == default)):
+                sha = c.get("sha", "")
+                if sha and sha not in commits:
+                    commit = c.get("commit", {})
+                    commits[sha] = {
+                        "sha": sha[:7],
+                        "full_sha": sha,
+                        "message": (commit.get("message") or "").split("\n")[0],
+                        "date": (commit.get("committer") or {}).get("date", ""),
+                        "author": (commit.get("author") or {}).get("email", ""),
+                    }
+        print(f"GitHub: {repo} ({source}, pushed {r.get('pushed_at') or 'unknown'}): "
+              f"{len(tips)} branch tip(s) read, {len(commits)} commit(s)", file=sys.stderr)
+        if commits:
+            scan.commits_by_repo[repo] = sorted(commits.values(), key=lambda c: c["date"], reverse=True)
+    scan.requests = GH_BUDGET.requests
+    return scan
 
 
 def get_gitea_commits(token, since, until):
@@ -567,7 +783,7 @@ def format_date(raw):
 
 
 def build_markdown(target: date, github_commits, gitea_commits, github_problem=None,
-                   github_problems=()):
+                   github_problems=(), github_warnings=()):
     label = "today" if target == date.today() else target.isoformat()
     lines = [
         "---",
@@ -593,6 +809,10 @@ def build_markdown(target: date, github_commits, gitea_commits, github_problem=N
         lines.append("> **GitHub INCOMPLETE — some activity may be missing:**")
         for problem in github_problems:
             lines.append(f"> - {problem}")
+        lines.append("")
+    if github_warnings:
+        for warning in github_warnings:
+            lines.append(f"> Note: {warning}")
         lines.append("")
     if github_commits:
         for repo, commits in sorted(github_commits.items()):
@@ -644,7 +864,7 @@ def parse_iso_date(arg):
 
 def write_run_marker(target: date, out_path, github_ok, gitea_ok,
                      github_commits, gitea_commits, github_complete=None,
-                     github_error="", github_token_expires="", github_login=""):
+                     github_error="", github_token_expires="", github_login="", scan=None):
     """Record the outcome of this run for the monitoring check to assert against.
 
     github_token_expires is the workload PAT's expiry as GitHub reports it; it is read
@@ -667,6 +887,15 @@ def write_run_marker(target: date, out_path, github_ok, gitea_ok,
         # harness prove the marker came from the run it started (KSA-358 F5).
         "invocation_id": os.environ.get("INVOCATION_ID", ""),
     }
+    if scan is not None:
+        # KTA-131: how GitHub was covered. Counts and repository names only, never a credential.
+        marker.update({
+            "github_discovery": "repository-listing+activity",
+            "github_repos_listed": scan.repos_listed,
+            "github_repos_checked": [f"{name} ({source})" for name, source in scan.candidates],
+            "github_requests": scan.requests,
+            "github_warnings": scan.warnings,
+        })
     os.makedirs(os.path.dirname(RUN_MARKER), exist_ok=True)
     with open(RUN_MARKER, "w") as fh:
         json.dump(marker, fh, indent=2)
@@ -699,17 +928,24 @@ def main():
     since, until = date_bounds(target)
 
     print(f"Fetching GitHub commits for {target.isoformat()}...", file=sys.stderr)
-    github_commits, github_problems = {}, []
+    github_commits, github_problems, github_warnings, scan = {}, [], [], None
     github_problem, github_expiry, github_ok, github_login = None, "", False, ""
+    GH_BUDGET.reset()
     try:
         github_login, github_expiry = github_probe()
         github_ok = True
-        github_commits, github_problems = get_github_commits(since, until)
+        scan = get_github_commits(since, until)
+        github_commits, github_problems, github_warnings = scan.commits_by_repo, scan.problems, scan.warnings
+        print(f"GitHub discovery: {scan.repos_listed} repositories listed; {len(scan.candidates)} "
+              f"pushed since {since} ({sum(1 for _, s in scan.candidates if s != 'listing')} "
+              f"from the events feed); {scan.requests} API requests", file=sys.stderr)
     except GitHubUnavailable as exc:
         github_problem = str(exc)
         print(f"Error: GitHub UNAVAILABLE: {github_problem}", file=sys.stderr)
     for problem in github_problems:
         print(f"Error: GitHub INCOMPLETE: {problem}", file=sys.stderr)
+    for warning in github_warnings:
+        print(f"Warning: GitHub: {warning}", file=sys.stderr)
 
     token = get_gitea_token()
 
@@ -727,7 +963,7 @@ def main():
         )
 
     content = build_markdown(target, github_commits, gitea_commits, github_problem,
-                             github_problems)
+                             github_problems, github_warnings)
 
     out_path = write_output(target, content)
 
@@ -739,7 +975,7 @@ def main():
     write_run_marker(target, out_path, github_ok and not github_problem, gitea_ok,
                      github_commits, gitea_commits, github_complete=github_complete,
                      github_error=github_error, github_token_expires=github_expiry,
-                     github_login=github_login)
+                     github_login=github_login, scan=scan)
 
     print(f"\nWritten to: {out_path}\n", file=sys.stderr)
     print(content)

@@ -2604,11 +2604,16 @@ read)*", never "no commits" (KSA-358 R2-2).
   "github_commits": 1,
   "gitea_commits": 30,
   "written_at": "2026-07-26T22:39:52.705236+00:00",
-  "invocation_id": "0f9c…"
+  "invocation_id": "0f9c…",
+  "github_discovery": "repository-listing+activity",
+  "github_repos_listed": 97,
+  "github_repos_checked": ["kevinpinscoe/git.kevininscoe.com (listing)", "kevinpinscoe/tools (listing)"],
+  "github_requests": 12,
+  "github_warnings": []
 }
 ```
 
-`github_ok` / `gitea_ok` are **reachability probes** (`gh api /user` and Gitea `/user`), not commit counts — a quiet day and a broken credential both produce zero commits, so counts cannot tell them apart. `~/admin/check-what-did-i/` asserts against these flags. `github_complete` is false when any GitHub read failed or coverage cannot be proven, and `github_error` lists every reason (KSA-358 F2): a failed, rate-limited, timed-out or unreadable response on **any** events or commits page (page 2 onward included); the events feed stopping at GitHub's 300-event cap without reaching the start of the day (R2-2: the cap is recognised by the number of events retrieved, so three full pages followed by an empty page count as capped, not only a 422 on page 4; and "reaching the start of the day" is judged from the feed's end, the newest of its last 10 events in feed order, so one isolated out-of-order older event cannot prove coverage); a day older than the feed's 90-day window; or a repository with more than 1,000 commits that day. What was read before the failure stays in the note. The feed's normal end — a short or empty page, or the HTTP 422 "pagination is limited" past the cap — is not a failure. `github_login` is the account `/user` returned (on Linux it must be `kevinpinscoe`), and `invocation_id` is systemd's `INVOCATION_ID` for the run (empty outside systemd), which the acceptance harness matches against the unit it started. `github_token_expires` is the workload PAT's expiry from GitHub's `github-authentication-token-expiration` header (a date, never the token); `~/admin/check-github-token-expiry` reads it (KSA-358).
+`github_ok` / `gitea_ok` are **reachability probes** (`gh api /user` and Gitea `/user`), not commit counts — a quiet day and a broken credential both produce zero commits, so counts cannot tell them apart. `~/admin/check-what-did-i/` asserts against these flags. `github_complete` is false when any GitHub read that coverage depends on failed, and `github_error` lists every reason (KSA-358 F2, KTA-131): a failed, rate-limited, timed-out or unreadable response on **any** page of the repository listing, a repository's activity log or a branch's commits; a listing longer than 3,000 repositories, an activity log longer than 1,000 entries, more than 40 changed branch tips in one repository or more than 1,000 commits on one tip; a day older than the activity log's one-year reach; or the run's request budget or time limit being used up. What was read before the failure stays in the note. `github_warnings` lists trouble that leaves coverage intact: the supplementary events feed being unreadable, a repository it names that no longer exists, or a rewritten branch tip GitHub no longer holds. `github_repos_listed`, `github_repos_checked` (each with the source that found it) and `github_requests` show what the run covered. `github_login` is the account `/user` returned (on Linux it must be `kevinpinscoe`), and `invocation_id` is systemd's `INVOCATION_ID` for the run (empty outside systemd), which the acceptance harness matches against the unit it started. `github_token_expires` is the workload PAT's expiry from GitHub's `github-authentication-token-expiration` header (a date, never the token); `~/admin/check-github-token-expiry` reads it (KSA-358).
 
 **GitHub credential (Linux, KSA-358).** GitHub is read with a dedicated, read-only, fine-grained
 workload PAT, OpenBao `app/what-did-i-github`, never with a human's or an AI agent's credential:
@@ -2625,39 +2630,98 @@ workload PAT, OpenBao `app/what-did-i-github`, never with a human's or an AI age
   mode `0700` — whose `hosts.yml` configures `github.com` and nothing else. `/user` must answer
   `kevinpinscoe`. The wrapper also unsets `GH_BIN` and `GH_HOST` and forces `GITHUB_USER`.
 - **Fail closed.** No AppRole files, no brokered `GH_CONFIG_DIR`, a refused token, or an unreadable
-  events feed or repository: the note's GitHub section says **GitHub UNAVAILABLE** or **GitHub
+  repository listing, activity log or commit page: the note's GitHub section says **GitHub UNAVAILABLE** or **GitHub
   INCOMPLETE** with the reason (never "no commits"), the marker records it, and the run exits 1.
   If Parzival cannot fetch the token at all, the run fails before writing anything. There is no
   fallback to `~/.config/gh`, `run-as-kevin.sh` or the agents' `github-pr-kevinpinscoe`.
 - macOS is unchanged: gh from `PATH` (the `~/private-tools/gh` wrapper there) with its
   environment inherited untouched, `GH_TOKEN` included (KSA-358 F3); an incomplete GitHub section
   is shown in the note but still exits 0.
-- Tests: `bash tests/what-did-i-github.test.sh` (hermetic; 118 checks, including every-page failures, 401/403 denial,
-  rate limits, timeouts, normal pagination end, truncation (422 or an empty page 4 after 300 events,
-  an isolated old event), "no commits" suppressed when incomplete, and the macOS environment).
+- Tests: `bash tests/what-did-i-github.test.sh` (hermetic; 180 checks). They cover the credential
+  isolation above and every-page failures, 401/403 denial, rate limits (primary and secondary),
+  timeouts, the request budget, truncation, "no commits" suppressed when incomplete and the macOS
+  environment. They also cover KTA-131 discovery: a private repository with no PushEvent, a new
+  repository, a non-default (AI agent) branch, PR merges, force pushes, deleted branches,
+  duplicates, author versus pusher, Link pagination of the listing and activity, and renamed,
+  deleted, archived, empty and not-owned repositories.
+
+- Live acceptance (KTA-131): `bash ~/tools/tests/what-did-i-acceptance.sh`, run by Kevin in
+  his own terminal (rule 56 is `deny_agents`, and it starts system units with `sudo -A`). It runs
+  the installed `what-did-i 2026-12-20` and requires the private fixture
+  `kevinpinscoe/git.kevininscoe.com` @ `5b997eb`, a push whose PushEvent GitHub never published,
+  in the GitHub section, found through the listing. It then starts `what-did-i.service`, which
+  must be a new successful execution, and cross-checks its journal against an independent read
+  made with the same credential. It also checks:
+  - Parzival and OpenBao attribution of every PAT read to `what-did-i`;
+  - no token disclosure and no leftover runtime directory;
+  - the three monitoring units and both hermetic suites.
+
+  Exit codes: 0 ACCEPTED, 1 FAILED, 3 PENDING. PENDING means only that yesterday had no
+  private-repository push; no artificial push is made. Evidence is written to
+  `~/evidence/KTA-131/<UTC>-acceptance/`.
 
 Provisioning, the PAT's exact settings and Kevin's steps:
 `~/Projects/private/parzival-k-fed-config/provisioning/what-did-i-github.md`.
 
-**GitHub** — uses `gh api /users/kevinpinscoe/events` to identify repos that
-received a `PushEvent` on the target date. For each such repo, calls
-`GET /repos/{owner}/{repo}/commits?since=<day>T00:00:00Z&until=<next>T00:00:00Z&author=kevinpinscoe`
-to retrieve the commit details. Only repos that actually had a push that day incur
-a second API call; the other ~900+ repos are never queried.
+**GitHub — discovery and retrieval (KTA-131).** Until 2026-12-20 repositories were found only
+from PushEvents in `/users/kevinpinscoe/events`. That day GitHub published no PushEvent at all
+for about 45 hours, so a private push (`kevinpinscoe/git.kevininscoe.com` @ `5b997eb`) and two
+`kevinpinscoe/tools` pushes never reached the note, although the credential could read them. The
+Events API is now only a supplement.
 
-> **Backfill horizon.** GitHub caps this feed at **300 events** — page 4 returns
-> HTTP 422 or an empty page — so repo discovery only reaches as far back as those 300 events span.
-> At current activity that is roughly two weeks. Backfilling a day older than the
-> horizon is reported as GitHub INCOMPLETE (events feed truncated) and exits 1;
-> Gitea has no equivalent limit and backfills correctly at any depth. Before
-> re-running an old day, compare commit SHAs against the existing note — a
-> regeneration past the horizon will drop GitHub commits the note already holds.
->
-> The loop pages to exhaustion deliberately. It previously stopped as soon as a
-> page's *oldest* event predated the target, but the feed is not strictly ordered —
-> a lone 2026-05-05 event on page 1 ended the loop immediately, so any day whose
-> events had scrolled to page 2+ silently reported zero GitHub commits. Fixed
-> 2026-07-26; the cap makes full paging cost at most three calls.
+1. **Discover.** `GET /user/repos?visibility=all&affiliation=owner,collaborator,organization_member`,
+   every page by its `Link` header (at most 30 pages). This is every repository the credential can
+   read, public and private, owned or not. New repositories appear in it automatically, renamed
+   ones under their new name, and deleted ones simply drop out. Nothing is maintained by hand.
+2. **Narrow, soundly.** A repository is read only if its `pushed_at` is at or after the day's
+   start (UTC). `pushed_at` is the time of the newest ref update of any kind and never moves
+   backwards, so any repository that received a push carrying that day's commits, on that day or
+   later, is still a candidate. `updated_at` is not used: it does not track pushes. On
+   2026-12-20, 2 of 97 listed repositories were candidates.
+3. **Supplement.** PushEvents at or after the day's start add any repository the listing does not
+   hold (read through `GET /repos/{name}`). A repository that is listed but not pushed since the
+   day began is not read even when the feed names it. Events problems are warnings only.
+4. **Read each candidate's own activity log.** `GET /repos/{owner}/{repo}/activity` with the
+   shortest `time_period` that reaches back past the day's start, every page. It records every ref
+   update with its actor, including those the Events API omitted: pushes, force pushes, PR and
+   merge-queue merges, and branch creation and deletion. From the entries at or after the day's
+   start, the branch tips to read are:
+   - the default branch, by name;
+   - the newest pushed SHA of every other ref updated, including AI coding-agent branches;
+   - the tip a force push or a branch deletion left behind, so the day's commits on a rewritten or
+     deleted branch are not lost.
+5. **Read commits per tip.** `GET /repos/{owner}/{repo}/commits?sha=<tip>&since=<day>T00:00:00Z&until=<next>T00:00:00Z&author=kevinpinscoe`,
+   every page. Commits are de-duplicated by full SHA, so one on several branches is listed once,
+   and sorted newest first.
+
+**Semantics (unchanged from before KTA-131).** A commit is reported when GitHub attributes its
+**author** to `kevinpinscoe` and its committer date falls within the UTC day. Who pushed it does
+not matter: a Kevin-authored commit pushed by an agent or merged by someone else is reported, and
+another author's commit pushed by Kevin is not. A PR merge commit is reported when Kevin is its
+author, as GitHub records for a merge made in the web UI. The difference now is the branches read:
+every branch touched since the day began, not only the default branch.
+
+**Bounds.** At most 600 GitHub requests and 900 seconds per run
+(`WHATDIDI_GH_MAX_REQUESTS`, `WHATDIDI_GH_DEADLINE`), and 60 s per request. A rate limit, primary
+or secondary, stops the run's GitHub work. Every limit reached is reported as INCOMPLETE, naming
+what was not read.
+
+**Request volume.** `1 (/user) + ceil(repos/100) (listing) + 1–3 (events) + per candidate:
+pages of activity (normally 1) + one commits request per tip read`. A typical day with 2–3 active
+repositories costs about 10–15 requests. On 2026-12-20 the diagnostic used 8 requests, against a
+budget of 5,000 per hour.
+
+**Remaining limits.**
+
+- The activity log reaches back one year, so a backfill older than that reads only the default
+  branch and reports INCOMPLETE.
+- A fine-grained PAT can read only what its resource owner grants. Private repositories of another
+  account or organization are outside the listing; the events feed may name them but they cannot
+  be read.
+- A commit whose branch was rewritten or deleted and then collected by GitHub before the run is
+  gone; this is reported as a warning.
+- Commit attribution follows GitHub's author mapping, so a commit made with an email address not
+  linked to `kevinpinscoe` is not reported, as before.
 
 **Gitea** — resolves the token from OpenBao (`mount=app`, path `gitea`, field
 `token`), preferring delivery via `parzival` (identity `what-did-i`, profile
