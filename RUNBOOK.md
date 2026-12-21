@@ -2645,6 +2645,21 @@ workload PAT, OpenBao `app/what-did-i-github`, never with a human's or an AI age
   duplicates, author versus pusher, Link pagination of the listing and activity, and renamed,
   deleted, archived, empty and not-owned repositories.
 
+- Live acceptance (KTA-131): `bash ~/tools/tests/what-did-i-acceptance.sh`, run by Kevin in
+  his own terminal (rule 56 is `deny_agents`, and it starts system units with `sudo -A`). It runs
+  the installed `what-did-i 2026-12-20` and requires the private fixture
+  `kevinpinscoe/git.kevininscoe.com` @ `5b997eb`, a push whose PushEvent GitHub never published,
+  in the GitHub section, found through the listing. It then starts `what-did-i.service`, which
+  must be a new successful execution, and cross-checks its journal against an independent read
+  made with the same credential. It also checks:
+  - Parzival and OpenBao attribution of every PAT read to `what-did-i`;
+  - no token disclosure and no leftover runtime directory;
+  - the three monitoring units and both hermetic suites.
+
+  Exit codes: 0 ACCEPTED, 1 FAILED, 3 PENDING. PENDING means only that yesterday had no
+  private-repository push; no artificial push is made. Evidence is written to
+  `~/evidence/KTA-131/<UTC>-acceptance/`.
+
 Provisioning, the PAT's exact settings and Kevin's steps:
 `~/Projects/private/parzival-k-fed-config/provisioning/what-did-i-github.md`.
 
