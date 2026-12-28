@@ -69,6 +69,11 @@ progname=${0##*/}
 # fixes instantly. Four costs a few seconds and does not manufacture that noise.
 # Raise it with -j when the roots being scanned are spread over several hosts.
 jobs=4
+
+# Seconds to wait before each retry of the fetches that failed on a connection
+# error; one retry per entry. A forge that is restarting, or refusing a burst of
+# connections, is usually back within seconds. Set to '' to disable retries.
+retry_delays=${PULL_RETRY_DELAYS-5 15}
 dry_run=0
 autostash=0
 do_fetch=1
@@ -96,6 +101,10 @@ Options:
                    remote-tracking refs already on disk
   -q, --quiet      Only print repos that needed something, plus the summary
   -h, --help       Show this help
+
+A fetch that fails on a connection error (refused, reset, DNS) is retried after
+each of the waits in \$PULL_RETRY_DELAYS, in seconds (default "5 15"; set it to
+an empty string to disable). Other failures are reported without a retry.
 
 Exit status is zero only when every repo is current: any fetch failure, any
 branch that could not be fast-forwarded, and any divergence makes it non-zero.
@@ -148,6 +157,13 @@ if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
     echo "$progname: --jobs must be a positive integer, got '$jobs'" >&2
     exit 2
 fi
+
+for delay in $retry_delays; do
+    if ! [[ "$delay" =~ ^[0-9]+$ ]]; then
+        echo "$progname: PULL_RETRY_DELAYS must be whole seconds separated by spaces, got '$retry_delays'" >&2
+        exit 2
+    fi
+done
 
 if ! command -v git >/dev/null 2>&1; then
     echo "$progname: git not found on PATH" >&2
@@ -443,6 +459,30 @@ fetch_one() {
     fi
 }
 
+# Fetch the repos with the given indexes, $jobs at a time. $1 is the spinner text.
+fetch_batches() {
+    local msg=$1 count=0 idx
+    shift
+    for idx in "$@"; do
+        fetch_one "$idx" "${repos[$idx]}" &
+        count=$((count + 1))
+        if ((count % jobs == 0 || count == $#)); then
+            wait
+            spinner_set "$msg ($count/$#)"
+        fi
+    done
+}
+
+# True when a failed fetch looks like a passing connection problem. Refused
+# credentials, prompts and missing repositories are not: a retry cannot fix them.
+# Timeouts are left out on purpose, since each one can take minutes to fail and
+# retrying a host that is really down would multiply that.
+is_transient() {
+    grep -qiE 'timed out|timeout' "$workdir/err.$1" 2>/dev/null && return 1
+    grep -qiE 'connection refused|connection reset|connection closed by|kex_exchange_identification|could not resolve host|temporary failure in name resolution|network is unreachable|no route to host|failed to connect to|could(n.t| not) connect to server' \
+        "$workdir/err.$1" 2>/dev/null
+}
+
 if ((do_fetch)); then
     if ((dry_run)); then
         spinner_stop
@@ -450,18 +490,28 @@ if ((do_fetch)); then
     else
         spinner_set "$progname: fetching $total repo(s) ($jobs parallel)…"
         say "$progname: fetching $total repo(s) ($jobs parallel)…"
-        i=0
-        while ((i < total)); do
-            batch_end=$((i + jobs))
-            ((batch_end > total)) && batch_end=$total
-            j=$i
-            while ((j < batch_end)); do
-                fetch_one "$j" "${repos[$j]}" &
-                j=$((j + 1))
-            done
-            wait
-            spinner_set "$progname: fetching $total repo(s) ($jobs parallel)… ($batch_end/$total)"
-            i=$batch_end
+        fetch_batches "$progname: fetching $total repo(s) ($jobs parallel)…" "${!repos[@]}"
+
+        for delay in $retry_delays; do
+            declare -a retry=()
+            declare -a keep=()
+            while IFS= read -r idx; do
+                if is_transient "$idx"; then
+                    retry+=("$idx")
+                else
+                    keep+=("$idx")
+                fi
+            done <"$fetch_failed_file"
+            ((${#retry[@]} == 0)) && break
+
+            spinner_stop
+            say "$progname: ${#retry[@]} fetch(es) failed to connect — retrying in ${delay}s"
+            spinner_start "$progname: waiting ${delay}s to retry ${#retry[@]} fetch(es)…"
+            sleep "$delay"
+            # Only the final outcome counts: fetch_one adds back what fails again.
+            : >"$fetch_failed_file"
+            ((${#keep[@]} > 0)) && printf '%s\n' "${keep[@]}" >"$fetch_failed_file"
+            fetch_batches "$progname: retrying ${#retry[@]} fetch(es)…" "${retry[@]}"
         done
         spinner_stop
     fi
@@ -486,7 +536,9 @@ for repo in "${repos[@]}"; do
     repo_changed=0
 
     if [[ "$fetch_failed_idx" == *" $idx "* ]]; then
-        reason=$(head -n 3 "$workdir/err.$idx" 2>/dev/null | tr '\n' ' ')
+        # ssh ends its messages with CR LF; a CR left in would send the cursor
+        # back to column 0 and overwrite the repo's name on a terminal.
+        reason=$(head -n 3 "$workdir/err.$idx" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
         note "$progname: $disp — FETCH FAILED: ${reason:-unknown error}"
         attention+=("$disp — fetch failed; remote commits may still be missing: ${reason:-unknown error}")
         failed=$((failed + 1))
@@ -590,7 +642,7 @@ needs_attention=${#attention[@]}
 echo "$progname: done — $updated branch(es) fast-forwarded, $current repo(s) already current, $failed failure(s), $needs_attention needing attention"
 
 if ((needs_attention > 0)); then
-    note "$progname: these need a human — remote commits are fetched but not merged:"
+    note "$progname: these need a human:"
     for item in "${attention[@]}"; do
         note "$progname:   $item"
     done
