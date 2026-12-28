@@ -2204,6 +2204,7 @@ make clean     # remove local build artifact
 
 - `~/tools/pull`: executable script
 - `~/tools/tests/pull-no-prompt.test.sh`: offline test of the non-interactive fetch (KTA-136); `bash ~/tools/tests/pull-no-prompt.test.sh`, exit 0 and `9/9 checks passed` on success
+- `~/tools/tests/pull-retry.test.sh`: offline test of the fetch retries; `bash ~/tools/tests/pull-retry.test.sh`, exit 0 on success
 - `~/.config/check-git-repos-source/ignore.txt`: ignore list, **shared with `check-git-repos`**. Entries are matched as plain path prefixes (equivalent to that tool's `--ignore-prefix` mode) and pruned inside `find`, so an ignored tree is never walked. On the container host this also excludes `/mac-home/go/pkg/` — the Go module cache, which holds no `.git` directories but is large enough on the slow `/mac-home` bind mount to cost ~20s of dead walking if left in.
 
 **Usage:**
@@ -2214,7 +2215,8 @@ pull --dry-run             # report what would happen; change nothing
 pull ~/Projects/private    # limit the sweep to given paths
 pull --autostash           # stash local changes that block a fast-forward
 pull --no-fetch            # no network; fast-forward from refs already on disk
-pull -j 16                 # more parallel fetches (default 8)
+pull -j 16                 # more parallel fetches (default 4)
+PULL_RETRY_DELAYS= pull    # do not retry failed connections (default "5 15")
 pull -q                    # only repos that needed something, plus the summary
 ```
 
@@ -2233,6 +2235,14 @@ pull -q                    # only repos that needed something, plus the summary
 **Progress spinner:**
 
 On a real terminal (`[[ -t 2 ]]`), a braille spinner runs on stderr during discovery and fetch — the same `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` frames, 80ms cadence, and `\r`/`\r\033[K` redraw-and-clear style as `check-git-repos`. It shows `scanning for repositories…` during discovery, then `fetching N repo(s) (J parallel)… (done/N)` per completed fetch batch, and is cleared before the fast-forward loop starts printing its own per-repo lines. It never appears when stderr isn't a terminal (cron, CI, piped output) or during `--dry-run`/`--no-fetch`, since those paths are effectively instant. This exists because discovery alone can take the better part of a minute when `$HOME`/`$CHECK_GIT_REPOS` crosses a slow bind mount (e.g. the container's `/mac-home`) — without it, a slow run looks indistinguishable from a hang, since `say()` only prints a line for a repo that changed, diverged, or needs attention.
+
+**Retries:**
+
+A fetch that fails on a connection error is retried, so a forge that is briefly restarting or refusing connections does not leave repos listed as needing a human. After the first pass, `pull` waits 5 seconds and fetches only the repos that failed to connect, then waits 15 seconds and tries once more. Each round prints `N fetch(es) failed to connect — retrying in Ns` (not with `-q`). Only a repo whose last attempt failed is reported.
+
+- **Retried:** connection refused, reset or closed, DNS failures, and unreachable networks or hosts.
+- **Not retried:** refused credentials, anything that would have prompted, and missing repositories, because a retry cannot fix them. Timeouts are not retried either: each can take minutes to fail, so a host that is really down would hold up the run.
+- `PULL_RETRY_DELAYS` sets the waits, in whole seconds separated by spaces, with one retry per entry. An empty value disables retries.
 
 **Non-interactive fetches (KTA-136):**
 
